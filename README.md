@@ -31,6 +31,16 @@ flowchart LR
 
 ### 第 1 步：安装插件
 
+**方式 A：一句话让 Antigravity 自己装（推荐，不用敲命令）**
+
+直接复制下面这句话发给 Antigravity：
+
+```text
+请帮我安装 agy-mg 插件：把 https://github.com/sgyueran/agy-mg.git 克隆到一个独立目录（如 ~/.gemini/antigravity/scratch/agy-mg，不要污染我当前项目），依次执行 npm install、npm run build、npm run install:plugin，安装完成后校验插件目录并告诉我如何启用。
+```
+
+**方式 B：手动命令行安装**
+
 ```bash
 git clone https://github.com/sgyueran/agy-mg.git
 cd agy-mg

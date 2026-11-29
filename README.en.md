@@ -31,6 +31,16 @@ Requires **Node.js >= 20**.
 
 ### 1. Install the plugin
 
+**Option A: One-sentence auto-install in Antigravity (Recommended)**
+
+Paste this straight into Antigravity chat:
+
+```text
+Please install the agy-mg plugin for me: clone https://github.com/sgyueran/agy-mg.git into a separate folder (e.g. ~/.gemini/antigravity/scratch/agy-mg, outside my current project), run npm install, npm run build, and npm run install:plugin, validate the installed plugin, and tell me how to enable it.
+```
+
+**Option B: Manual terminal install**
+
 ```bash
 git clone https://github.com/sgyueran/agy-mg.git
 cd agy-mg
