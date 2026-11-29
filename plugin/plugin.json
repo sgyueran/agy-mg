@@ -1,0 +1,12 @@
+{
+  "name": "agy-mg",
+  "displayName": "agy-mg 模型调度",
+  "version": "0.2.0",
+  "description": "零补丁 Antigravity 多协议模型插件：支持 OMP 12 职能分流、`/mg-helper` 访谈式槽位配置、`/mg-swarm` 按控制台槽位自动编排与自然语言 / `@role` 派单，兼容 OpenAI、Responses、Anthropic、Gemini、System One、任意 baseUrl+apiKey 模型拉取、外部 CLI 与本机 Magpie 勾选导入。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/mg-helper 请用访谈方式帮我把已配置的模型分配到 12 个 OMP 职能槽位中",
+    "/mg-swarm 请拆解这个需求并按控制台已配置的 OMP 职能槽位自动并发执行",
+    "打开 agy-mg 模型控制台，管理外部模型与 12 个 OMP 职能槽位"
+  ]
+}

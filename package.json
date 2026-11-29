@@ -1,0 +1,67 @@
+{
+  "name": "agy-mg",
+  "version": "0.2.0",
+  "license": "MIT",
+  "author": "sgyueran",
+  "description": "Zero-patch Antigravity plugin & MCP App for OMP 12-role multi-model orchestration (/mg-swarm, /mg-helper) and multi-protocol worker dispatch (OpenAI, Responses, Anthropic, Gemini, System One, Magpie, and CLI bridges).",
+  "keywords": [
+    "antigravity",
+    "agy",
+    "mcp",
+    "mcp-app",
+    "ai-agent",
+    "multi-model",
+    "swarm",
+    "omp",
+    "openai",
+    "anthropic",
+    "gemini",
+    "magpie"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sgyueran/agy-mg.git"
+  },
+  "homepage": "https://github.com/sgyueran/agy-mg#readme",
+  "bugs": {
+    "url": "https://github.com/sgyueran/agy-mg/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "agy-mg": "dist/cli.mjs"
+  },
+  "files": [
+    "dist/",
+    "plugin/",
+    "scripts/install-plugin.mjs",
+    "README.md",
+    "README.en.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "node scripts/build.mjs",
+    "install:plugin": "node scripts/install-plugin.mjs",
+    "version:sync": "node scripts/sync-version.mjs",
+    "version": "node scripts/sync-version.mjs && git add plugin/plugin.json src/server/index.ts src/cli/index.ts src/ui/app.ts",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build",
+    "release:check": "npm run typecheck && npm test && npm run build && npm pack --dry-run"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0",
+    "zod": "^4.2.0"
+  }
+}

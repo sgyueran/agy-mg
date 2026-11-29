@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="agy-mg logo">
+  <defs>
+    <linearGradient id="bg" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E1B4B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="lead" x1="28" y1="42" x2="66" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="76" y1="30" x2="102" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <!-- 10%+ safe margin: outer badge spans 14..114 -->
+  <rect x="14" y="14" width="100" height="100" rx="22" fill="url(#bg)" stroke="#6366F1" stroke-opacity="0.55" stroke-width="3"/>
+
+  <!-- Dispatch connectors from lead planner node to 3 external worker nodes -->
+  <path d="M52 64 C66 64, 68 38, 86 38" fill="none" stroke="#34D399" stroke-width="4.5" stroke-linecap="round"/>
+  <path d="M52 64 L86 64" fill="none" stroke="#38BDF8" stroke-width="4.5" stroke-linecap="round"/>
+  <path d="M52 64 C66 64, 68 90, 86 90" fill="none" stroke="#F59E0B" stroke-width="4.5" stroke-linecap="round"/>
+
+  <!-- Lead planner node (diamond/hub) -->
+  <polygon points="44,44 62,64 44,84 26,64" fill="url(#lead)" stroke="#E0F2FE" stroke-width="2.5" stroke-linejoin="round"/>
+  <circle cx="44" cy="64" r="6" fill="#0F172A"/>
+
+  <!-- Worker nodes (multi-protocol dispatch targets) -->
+  <circle cx="91" cy="38" r="9.5" fill="#10B981" stroke="#ECFDF5" stroke-width="2.5"/>
+  <circle cx="91" cy="64" r="9.5" fill="#0EA5E9" stroke="#F0F9FF" stroke-width="2.5"/>
+  <circle cx="91" cy="90" r="9.5" fill="#F59E0B" stroke="#FFFBEB" stroke-width="2.5"/>
+</svg>
