@@ -2,23 +2,35 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { redactSecretText, resolveDataDir } from "../config/store.js";
-import type { RunSummary, WorkerRunResult, WorkerSession } from "../types.js";
+import type { RunSummary, ToolPolicy, WorkerRunResult, WorkerSession } from "../types.js";
 
 const SAFE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
-const MAX_INDEX_ENTRIES = 500;
 const MAX_RUN_FILES = 150;
+const MAX_INDEX_ENTRIES = MAX_RUN_FILES;
 const MAX_SESSION_FILES = 100;
+const RENAME_RETRY_DELAYS_MS = [25, 60, 120];
 
-/** Per-dataDir serialization queue for runs/index.json updates */
+export interface SessionIndexEntry {
+  sessionId: string;
+  model: string;
+  cwd: string;
+  policy: ToolPolicy;
+  createdAt: string;
+  updatedAt: string;
+  runIds: string[];
+  messageCount: number;
+}
+
+/** Per-path serialization queue for index.json updates */
 const indexQueues = new Map<string, Promise<unknown>>();
 
-function enqueueIndexOp<T>(dataDir: string, fn: () => Promise<T>): Promise<T> {
-  const prev = indexQueues.get(dataDir) ?? Promise.resolve();
+function enqueueIndexOp<T>(queueKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = indexQueues.get(queueKey) ?? Promise.resolve();
   const next = prev.catch(() => undefined).then(fn);
-  indexQueues.set(dataDir, next);
+  indexQueues.set(queueKey, next);
   next.finally(() => {
-    if (indexQueues.get(dataDir) === next) {
-      indexQueues.delete(dataDir);
+    if (indexQueues.get(queueKey) === next) {
+      indexQueues.delete(queueKey);
     }
   });
   return next;
@@ -50,6 +62,10 @@ function getSessionsDir(dataDir?: string): string {
   return path.join(resolveDataDir(dataDir), "sessions");
 }
 
+function getSessionsIndexPath(dataDir?: string): string {
+  return path.join(getSessionsDir(dataDir), "index.json");
+}
+
 function getRunsDir(dataDir?: string): string {
   return path.join(resolveDataDir(dataDir), "runs");
 }
@@ -65,17 +81,27 @@ async function atomicWriteJson(filePath: string, payload: unknown): Promise<void
   const tmpPath = `${filePath}.${suffix}`;
   const serialized = `${JSON.stringify(payload, null, 2)}\n`;
   await fs.writeFile(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
-  try {
-    await fs.rename(tmpPath, filePath);
-  } catch (err: unknown) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "EPERM" || code === "EEXIST" || code === "EACCES") {
-      await fs.copyFile(tmpPath, filePath);
-      await fs.unlink(tmpPath).catch(() => undefined);
-    } else {
-      await fs.unlink(tmpPath).catch(() => undefined);
-      throw err;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < RENAME_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      await fs.rename(tmpPath, filePath);
+      return;
+    } catch (err: unknown) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EPERM" && code !== "EACCES" && code !== "EEXIST") {
+        await fs.unlink(tmpPath).catch(() => undefined);
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, RENAME_RETRY_DELAYS_MS[attempt]));
     }
+  }
+  try {
+    await fs.copyFile(tmpPath, filePath);
+    await fs.unlink(tmpPath).catch(() => undefined);
+  } catch {
+    await fs.unlink(tmpPath).catch(() => undefined);
+    throw lastErr;
   }
 }
 
@@ -166,14 +192,13 @@ export async function pruneOldJsonFiles(
 
 const MAX_PERSISTED_IMAGE_BASE64_CHARS = 256 * 1024;
 
-function trimOversizedImagesForDisk(session: WorkerSession): WorkerSession {
+export function trimOversizedImagesForDisk(session: WorkerSession): WorkerSession {
   return {
     ...session,
     messages: session.messages.map((msg) => {
       if (!msg.images || msg.images.length === 0) return msg;
-      return {
-        ...msg,
-        images: msg.images.map((img) => {
+      const keptImages = msg.images
+        .map((img) => {
           const next = { ...img };
           if (next.base64 && next.base64.length > MAX_PERSISTED_IMAGE_BASE64_CHARS) {
             delete next.base64;
@@ -186,10 +211,83 @@ function trimOversizedImagesForDisk(session: WorkerSession): WorkerSession {
             delete next.url;
           }
           return next;
-        }),
+        })
+        .filter((img) => Boolean(img.base64 || img.url));
+
+      if (keptImages.length === 0) {
+        const { images: _dropped, ...rest } = msg;
+        return rest;
+      }
+      return {
+        ...msg,
+        images: keptImages,
       };
     }),
   };
+}
+
+function toSessionIndexEntry(session: WorkerSession): SessionIndexEntry {
+  return {
+    sessionId: session.sessionId,
+    model: session.model,
+    cwd: session.cwd,
+    policy: session.policy,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    runIds: [...session.runIds],
+    messageCount: session.messages.length,
+  };
+}
+
+async function rebuildSessionsIndex(dataDir?: string): Promise<SessionIndexEntry[]> {
+  const dir = getSessionsDir(dataDir);
+  let files: string[];
+  try {
+    files = await fs.readdir(dir);
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return [];
+    throw err;
+  }
+
+  const entries: SessionIndexEntry[] = [];
+  for (const name of files) {
+    if (!name.endsWith(".json") || name === "index.json") continue;
+    try {
+      const raw = await fs.readFile(path.join(dir, name), "utf8");
+      const parsed = JSON.parse(raw) as WorkerSession;
+      if (parsed && typeof parsed.sessionId === "string") {
+        entries.push(
+          toSessionIndexEntry({
+            ...parsed,
+            messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+            runIds: Array.isArray(parsed.runIds) ? parsed.runIds : [],
+          }),
+        );
+      }
+    } catch {
+      // skip corrupt session entry
+    }
+  }
+  entries.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+  return entries.slice(0, MAX_SESSION_FILES);
+}
+
+async function readSessionsIndex(dataDir?: string): Promise<SessionIndexEntry[]> {
+  const indexPath = getSessionsIndexPath(dataDir);
+  try {
+    const raw = await fs.readFile(indexPath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed as SessionIndexEntry[];
+    }
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT") {
+      // rebuild below on parse/read issue
+    }
+  }
+  return rebuildSessionsIndex(dataDir);
 }
 
 export async function saveSession(
@@ -198,7 +296,8 @@ export async function saveSession(
   secrets: Array<string | undefined> = [],
 ): Promise<string> {
   const safeId = assertValidStorageId(session.sessionId, "sessionId");
-  const sessionsDir = getSessionsDir(dataDir);
+  const resolved = resolveDataDir(dataDir);
+  const sessionsDir = getSessionsDir(resolved);
   const filePath = path.join(sessionsDir, `${safeId}.json`);
   const compactedSession = trimOversizedImagesForDisk({
     ...session,
@@ -206,7 +305,22 @@ export async function saveSession(
   });
   const sanitized = redactDeep(compactedSession, secrets);
   await atomicWriteJson(filePath, sanitized);
-  await pruneOldJsonFiles(sessionsDir, MAX_SESSION_FILES, new Set([`${safeId}.json`]));
+
+  const indexEntry = toSessionIndexEntry(sanitized);
+  await enqueueIndexOp(`sessions:${resolved}`, async () => {
+    const existing = await readSessionsIndex(resolved);
+    const filtered = existing.filter((item) => item.sessionId !== indexEntry.sessionId);
+    const next = [indexEntry, ...filtered]
+      .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""))
+      .slice(0, MAX_SESSION_FILES);
+    await atomicWriteJson(getSessionsIndexPath(resolved), next);
+    await pruneOldJsonFiles(
+      sessionsDir,
+      MAX_SESSION_FILES + 1,
+      new Set(["index.json", `${safeId}.json`]),
+    );
+  });
+
   return filePath;
 }
 
@@ -236,31 +350,18 @@ export async function listSessions(
   dataDir: string | undefined,
   limit = 50,
 ): Promise<WorkerSession[]> {
-  const dir = getSessionsDir(dataDir);
-  let files: string[];
-  try {
-    files = await fs.readdir(dir);
-  } catch (err: unknown) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT") return [];
-    throw err;
-  }
-
-  const sessions: WorkerSession[] = [];
-  for (const name of files) {
-    if (!name.endsWith(".json")) continue;
-    try {
-      const raw = await fs.readFile(path.join(dir, name), "utf8");
-      const parsed = JSON.parse(raw) as WorkerSession;
-      if (parsed && typeof parsed.sessionId === "string") {
-        sessions.push(parsed);
-      }
-    } catch {
-      // skip corrupt session entry
-    }
-  }
-  sessions.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
-  return sessions.slice(0, Math.max(1, limit));
+  const resolved = resolveDataDir(dataDir);
+  const entries = await readSessionsIndex(resolved);
+  return entries.slice(0, Math.max(1, limit)).map((entry) => ({
+    sessionId: entry.sessionId,
+    model: entry.model,
+    cwd: entry.cwd,
+    policy: entry.policy,
+    messages: [],
+    createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt,
+    runIds: Array.isArray(entry.runIds) ? [...entry.runIds] : [],
+  }));
 }
 
 async function rebuildRunsIndex(dataDir?: string): Promise<RunSummary[]> {
@@ -326,7 +427,7 @@ export async function saveRun(
   await atomicWriteJson(filePath, sanitized);
 
   const summary = toRunSummary(sanitized);
-  await enqueueIndexOp(resolved, async () => {
+  await enqueueIndexOp(`runs:${resolved}`, async () => {
     const existing = await readRunsIndex(resolved);
     const filtered = existing.filter((item) => item.runId !== summary.runId);
     const next = [summary, ...filtered]
@@ -335,7 +436,7 @@ export async function saveRun(
     await atomicWriteJson(getRunsIndexPath(resolved), next);
     await pruneOldJsonFiles(
       getRunsDir(resolved),
-      MAX_RUN_FILES,
+      MAX_RUN_FILES + 1,
       new Set(["index.json", `${safeId}.json`]),
     );
   });

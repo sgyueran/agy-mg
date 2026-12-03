@@ -18,31 +18,139 @@ import path from "node:path";
  *    - Dynamic configured custom aliases from config.json (keys only; secrets never read/emitted)
  */
 
+const EFFORT_SUFFIX = "(?::(?:none|minimal|low|medium|high|xhigh|max))?";
+const OMP_ROLES = [
+  "default",
+  "slow",
+  "plan",
+  "smol",
+  "tiny",
+  "task",
+  "advisor",
+  "commit",
+  "vision",
+  "designer",
+  "web",
+  "memory",
+];
+const OMP_ROLE_ALT = OMP_ROLES.join("|");
+
 const MG_SWARM_RE = /(?:^|\s)\/mg-swarm(?:\s|$)/i;
 const MG_HELPER_RE = /(?:^|\s)\/mg-(?:helper|hleper)(?=\s|$)/i;
 const NATIVE_SWARM_RE = /(?:^|\s)\/swarm(?:\s|$)/i;
 const AGY_MG_RE = /\bagy\s+mg(?:\s+([a-zA-Z0-9._:/-]+))?/i;
-const OMP_ROLE_TOKEN_RE =
-  /(?:^|[\s，,。：:（(])(?:@|pi\/)(default|slow|plan|smol|tiny|task|advisor|commit|vision|designer|web|memory)(?::(?:none|minimal|low|medium|high|xhigh|max))?(?=$|[\s，,。：:）)])/i;
+const OMP_ROLE_TOKEN_RE = new RegExp(
+  `(?:^|[\\s，,。：:（(])(?:@|pi\\/)(${OMP_ROLE_ALT})${EFFORT_SUFFIX}(?=$|[\\s，,。！？!?.；;：:）)])`,
+  "i",
+);
+const WILDCARD_TOKEN_RE = new RegExp(
+  `(?:^|[\\s，,。：:（(])(?:(?:@|pi\\/)\\*${EFFORT_SUFFIX}|\\*:(?:none|minimal|low|medium|high|xhigh|max))(?=$|[\\s，,。！？!?.；;：:）)])`,
+  "i",
+);
+const STRONG_DELEGATE_WILDCARD_RE =
+  /(?:交给|派给|派个|派发给|派发|委派给|委派|路由给|路由到|转给|转交|调度给|调度|调用|\b(?:delegate|assign|route|hand\s*off)(?:\s+to)?|\brun\s+with)\s*\*(?=$|[\s，,。！？!?.；;：:）)])/i;
 
-const DELEGATE_VERB_RE =
-  /(交给|派给|派个|派发给|派发|委派给|委派|路由给|路由到|转给|转交|调度给|调度|调用|让|用|找|由)/;
+const SWARM_STATUS_LINE_RE = /^\s*@[a-z0-9_-]+\s+\[(?:done|stall)\]/i;
+
+const STRONG_ZH_VERB =
+  "(?:交给|派给|派个|派发给|派发|委派给|委派|路由给|路由到|转给|转交|调度给|调度|调用)";
+const WEAK_ZH_VERB_PREFIX =
+  "(?:让|用|找|由)(?:个|一个|这|那|这个|那个|外部|本地|对应)?\\s*";
+const STRONG_EN_VERB =
+  "\\b(?:delegate|assign|route|hand\\s*off|run\\s+with)\\b";
+const WEAK_EN_VERB = "\\b(?:use|ask)\\b";
+const ROLE_NOUN_ZH = "(?:模型|槽位|角色|代理|worker|agent)";
+const ROLE_NOUN_EN = "(?:model|role|slot|worker|agent)";
 
 const ROLE_MATCHERS = [
-  { alias: "default", label: "默认主力 (default)", re: /(默认主力|主力模型|默认模型)/i },
-  { alias: "slow", label: "深度推理 (slow)", re: /(深度推理|重型模型|深度排错)/i },
-  { alias: "plan", label: "规划架构 (plan)", re: /(规划架构|方案模式|架构拆解)/i },
-  { alias: "smol", label: "轻量快速 (smol)", re: /(轻量快速|轻量模型|极速组|group\/fast)/i },
-  { alias: "tiny", label: "极简任务 (tiny)", re: /(极简任务|极小模型)/i },
-  { alias: "task", label: "子代理执行 (task)", re: /(子代理执行|后台子代理|代理执行组|外部模型|子模型|group\/worker)/i },
-  { alias: "advisor", label: "顾问监督 (advisor)", re: /(顾问监督|监督模型|安全护栏|聪明组|group\/smart)/i },
-  { alias: "commit", label: "提交信息 (commit)", re: /(提交信息|commit\s*message)/i },
-  { alias: "vision", label: "视觉多模态 (vision)", re: /(视觉模型|多模态|看图|界面分析)/i },
-  { alias: "designer", label: "设计前端 (designer)", re: /(设计前端|ui\/ux|界面设计)/i },
-  { alias: "web", label: "网页搜索 (web)", re: /(网页搜索|联网搜索|keenable)/i },
-  { alias: "memory", label: "记忆处理 (memory)", re: /(记忆处理|记忆提取|记忆整理|压缩组|group\/compact)/i },
-  { alias: "lead", label: "主管总调度 (lead)", re: /(主管总调度|总调度|group\/lead)/i },
+  {
+    alias: "default",
+    label: "默认主力 (default)",
+    re: /(?:默认主力|主力模型|默认模型)/i,
+    modelRe: /(?:默认主力|主力模型|默认模型)/i,
+  },
+  {
+    alias: "slow",
+    label: "深度推理 (slow)",
+    re: /(?:深度推理|重型模型|深度排错)/i,
+    modelRe: /(?:深度推理|重型模型)/i,
+  },
+  {
+    alias: "plan",
+    label: "规划架构 (plan)",
+    re: /(?:规划架构|方案模式|架构拆解)/i,
+    modelRe: null,
+  },
+  {
+    alias: "smol",
+    label: "轻量快速 (smol)",
+    re: /(?:轻量快速|轻量模型|极速组|group\/fast)/i,
+    modelRe: /(?:轻量快速|轻量模型|极速组|group\/fast)/i,
+  },
+  {
+    alias: "tiny",
+    label: "极简任务 (tiny)",
+    re: /(?:极简任务|极小模型)/i,
+    modelRe: /(?:极小模型)/i,
+  },
+  {
+    alias: "task",
+    label: "子代理执行 (task)",
+    re: /(?:子代理执行|后台子代理|代理执行组|外部模型|子模型|group\/worker)/i,
+    modelRe: /(?:子代理执行|后台子代理|代理执行组|外部模型|子模型|group\/worker)/i,
+  },
+  {
+    alias: "advisor",
+    label: "顾问监督 (advisor)",
+    re: /(?:顾问监督|监督模型|安全护栏|聪明组|group\/smart)/i,
+    modelRe: /(?:顾问监督|监督模型|安全护栏|聪明组|group\/smart)/i,
+  },
+  {
+    alias: "commit",
+    label: "提交信息 (commit)",
+    re: /(?:提交信息|commit\s*message)/i,
+    modelRe: null,
+  },
+  {
+    alias: "vision",
+    label: "视觉多模态 (vision)",
+    re: /(?:视觉模型|多模态|看图|界面分析)/i,
+    modelRe: /(?:视觉模型|多模态)/i,
+  },
+  {
+    alias: "designer",
+    label: "设计前端 (designer)",
+    re: /(?:设计前端|ui\/ux|界面设计)/i,
+    modelRe: null,
+  },
+  {
+    alias: "web",
+    label: "网页搜索 (web)",
+    re: /(?:网页搜索|联网搜索|keenable)/i,
+    modelRe: /(?:keenable)/i,
+  },
+  {
+    alias: "memory",
+    label: "记忆处理 (memory)",
+    re: /(?:记忆处理|记忆提取|记忆整理|压缩组|group\/compact)/i,
+    modelRe: /(?:压缩组|group\/compact)/i,
+  },
 ];
+
+function sanitizeInputForMatching(rawInput) {
+  let text = String(rawInput ?? "").replace(/\r\n?/g, "\n");
+  // Strip fenced code blocks (```...``` and ~~~...~~~, including unclosed trailing fences)
+  text = text.replace(/```[\s\S]*?(?:```|$)/g, "\n");
+  text = text.replace(/~~~[\s\S]*?(?:~~~|$)/g, "\n");
+  // Ignore swarm board status lines (e.g. "@coordinator [done] ...", "@worker [stall] ...")
+  text = text
+    .split("\n")
+    .filter((line) => !SWARM_STATUS_LINE_RE.test(line))
+    .join("\n");
+  // Strip inline code spans (`...`) so code snippets never trigger routing
+  text = text.replace(/`[^`\n]*`/g, " ");
+  return text;
+}
 
 function loadPluginSnapshot() {
   const candidates = [];
@@ -100,7 +208,12 @@ function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function detectTrigger(input, snapshot) {
+const OMP_ROLE_SET = new Set(OMP_ROLES);
+
+function detectTrigger(rawInput, snapshot) {
+  const input = sanitizeInputForMatching(rawInput);
+  if (!input.trim()) return null;
+
   const { aliases: configuredAliases, enhanceNativeSwarm } = snapshot;
 
   // 0. `/mg-helper` (and typo alias `/mg-hleper`) Grill-Me role-slot setup wizard
@@ -128,7 +241,7 @@ function detectTrigger(input, snapshot) {
     };
   }
 
-  // 4.5. OMP-style `@role` / `pi/<role>` role selector token
+  // 4. OMP-style `@<role>` / `pi/<role>` role selector token (exact 12 OMP roles)
   const ompRoleMatch = input.match(OMP_ROLE_TOKEN_RE);
   if (ompRoleMatch && ompRoleMatch[1]) {
     const role = ompRoleMatch[1].toLowerCase();
@@ -139,33 +252,130 @@ function detectTrigger(input, snapshot) {
     };
   }
 
-  // 5. Natural language role delegation (requires delegation verb to avoid false positives)
-  if (DELEGATE_VERB_RE.test(input)) {
-    for (const role of ROLE_MATCHERS) {
-      if (role.re.test(input)) {
-        return {
-          kind: "role",
-          target: role.alias,
-          label: role.label,
-        };
-      }
-    }
+  // 4.2. OMP `*` selector (`@*`, `pi/*`, `*:high`, or delegation verb + `*`)
+  if (WILDCARD_TOKEN_RE.test(input) || STRONG_DELEGATE_WILDCARD_RE.test(input)) {
+    return {
+      kind: "wildcard",
+      target: "*",
+      label: "OMP 全角色选择器 (*)",
+    };
+  }
 
-    // 6. Dynamic match against user's configured custom aliases
-    const sortedAliases = [...configuredAliases]
-      .filter((a) => a.length >= 2)
-      .sort((a, b) => b.length - a.length);
-    for (const alias of sortedAliases) {
-      const re = new RegExp(
-        `(?:交给|派给|派发给|委派给|路由给|转给|调度给|让|用)\\s*[\`"'「]?${escapeRegExp(alias)}[\`"'」]?(?=$|[\\s，。！？,.;:：来去帮做写改查审跑执处实])`,
+  // 4.5. Explicit `@<customAlias>` / `pi/<customAlias>` against configured aliases
+  const sortedAliases = [...configuredAliases]
+    .filter((a) => a.length >= 2)
+    .sort((a, b) => b.length - a.length);
+  for (const alias of sortedAliases) {
+    const tokenRe = new RegExp(
+      `(?:^|[\\s，,。：:（(])(?:@|pi\\/)(${escapeRegExp(alias)})${EFFORT_SUFFIX}(?=$|[\\s，,。！？!?.；;：:）)])`,
+      "i",
+    );
+    if (tokenRe.test(input)) {
+      return {
+        kind: "alias",
+        target: alias,
+      };
+    }
+  }
+
+  // 5. Natural language role delegation (proximity <= 16 chars & verb strength guard)
+  for (const role of ROLE_MATCHERS) {
+    const strongZhRe = new RegExp(
+      `${STRONG_ZH_VERB}[^\\n]{0,16}?(?:${role.re.source})`,
+      "i",
+    );
+    if (strongZhRe.test(input)) {
+      return { kind: "role", target: role.alias, label: role.label };
+    }
+    const strongZhRoleNounRe = new RegExp(
+      `${STRONG_ZH_VERB}[^\\n]{0,16}?(?<![a-z0-9_-])${role.alias}\\s*${ROLE_NOUN_ZH}`,
+      "i",
+    );
+    if (strongZhRoleNounRe.test(input)) {
+      return { kind: "role", target: role.alias, label: role.label };
+    }
+    if (role.modelRe) {
+      const weakZhModelRe = new RegExp(
+        `${WEAK_ZH_VERB_PREFIX}(?:${role.modelRe.source})`,
         "i",
       );
-      if (re.test(input)) {
-        return {
-          kind: "alias",
-          target: alias,
-        };
+      if (weakZhModelRe.test(input)) {
+        return { kind: "role", target: role.alias, label: role.label };
       }
+    }
+    const weakZhNounRe = new RegExp(
+      `${WEAK_ZH_VERB_PREFIX}(?:${role.re.source}|(?<![a-z0-9_-])${role.alias}(?![a-z0-9_-]))\\s*${ROLE_NOUN_ZH}`,
+      "i",
+    );
+    if (weakZhNounRe.test(input)) {
+      return { kind: "role", target: role.alias, label: role.label };
+    }
+  }
+
+  // 5.5. English natural language role delegation
+  const strongEnRoleRe = new RegExp(
+    `${STRONG_EN_VERB}[^\\n]{0,16}?\\b(${OMP_ROLE_ALT})\\b`,
+    "i",
+  );
+  const strongEnRoleMatch = strongEnRoleRe.exec(input);
+  if (strongEnRoleMatch && strongEnRoleMatch[1]) {
+    const role = strongEnRoleMatch[1].toLowerCase();
+    const matched = ROLE_MATCHERS.find((r) => r.alias === role);
+    return {
+      kind: "role",
+      target: role,
+      label: matched?.label ?? `OMP 职能槽位 (@${role})`,
+    };
+  }
+
+  const weakEnRoleRe = new RegExp(
+    `${WEAK_EN_VERB}[^\\n]{0,16}?(?:\\b(${OMP_ROLE_ALT})\\s+${ROLE_NOUN_EN}\\b|\\b${ROLE_NOUN_EN}\\s+(${OMP_ROLE_ALT})\\b)`,
+    "i",
+  );
+  const weakEnRoleMatch = weakEnRoleRe.exec(input);
+  if (weakEnRoleMatch) {
+    const role = (weakEnRoleMatch[1] || weakEnRoleMatch[2] || "").toLowerCase();
+    if (role) {
+      const matched = ROLE_MATCHERS.find((r) => r.alias === role);
+      return {
+        kind: "role",
+        target: role,
+        label: matched?.label ?? `OMP 职能槽位 (@${role})`,
+      };
+    }
+  }
+
+  // 6. Dynamic match against user's configured custom aliases (Chinese & English)
+  for (const alias of sortedAliases) {
+    const escAlias = escapeRegExp(alias);
+    const zhStrongAliasRe = new RegExp(
+      `${STRONG_ZH_VERB}[^\\n]{0,16}?["'「]?(?<![a-z0-9._-])${escAlias}(?![a-z0-9._-])["'」]?(?=$|[\\s，。！？,.;:：来去帮做写改查审跑执处实])`,
+      "i",
+    );
+    const zhWeakAliasRe = new RegExp(
+      `${WEAK_ZH_VERB_PREFIX}["'「]?(?<![a-z0-9._-])${escAlias}(?![a-z0-9._-])["'」]?(?=$|[\\s，。！？,.;:：来去帮做写改查审跑执处实])`,
+      "i",
+    );
+    const enStrongAliasRe = new RegExp(
+      `${STRONG_EN_VERB}[^\\n]{0,16}?["']?(?<![a-z0-9._-])${escAlias}(?![a-z0-9._-])["']?(?=$|[\\s.,!?;:)])`,
+      "i",
+    );
+    const enWeakAliasRe = !OMP_ROLE_SET.has(alias.toLowerCase())
+      ? new RegExp(
+          `${WEAK_EN_VERB}[^\\n]{0,16}?["']?(?<![a-z0-9._-])${escAlias}(?![a-z0-9._-])["']?(?=$|[\\s.,!?;:)])`,
+          "i",
+        )
+      : null;
+    if (
+      zhStrongAliasRe.test(input) ||
+      zhWeakAliasRe.test(input) ||
+      enStrongAliasRe.test(input) ||
+      (enWeakAliasRe && enWeakAliasRe.test(input))
+    ) {
+      return {
+        kind: "alias",
+        target: alias,
+      };
     }
   }
 
@@ -220,9 +430,15 @@ function main() {
   );
   const bindingsHint =
     bindingPairs.length > 0 ? `已绑定职能槽位: ${bindingPairs.join(", ")}。` : "";
+  const MAX_ALIAS_HINT = 15;
+  const visibleAliases = snapshot.aliases.slice(0, MAX_ALIAS_HINT);
+  const aliasOverflow =
+    snapshot.aliases.length > MAX_ALIAS_HINT
+      ? ` 等共 ${snapshot.aliases.length} 个`
+      : "";
   const aliasHint =
     snapshot.aliases.length > 0
-      ? `当前已配置外部模型别名: ${snapshot.aliases.join(", ")}。${bindingsHint}`
+      ? `当前已配置外部模型别名: ${visibleAliases.join(", ")}${aliasOverflow}。${bindingsHint}`
       : "当前尚未配置外部模型别名（可打开 `mcp_agy-mg_mg_panel` 通过 baseUrl+apiKey 获取模型或从 Magpie 勾选导入）。";
 
   let message;

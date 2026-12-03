@@ -41,6 +41,17 @@ export interface CliBridgeConfig {
   timeoutMs?: number;
 }
 
+export interface ModelPricing {
+  /** USD per 1M uncached input tokens */
+  inputPer1M?: number;
+  /** USD per 1M output tokens */
+  outputPer1M?: number;
+  /** USD per 1M cached input read tokens */
+  cachedInputPer1M?: number;
+  /** USD per 1M cache creation write tokens */
+  cacheWritePer1M?: number;
+}
+
 export interface ModelProfile {
   /** Short alias invoked via `agy mg <name>` (e.g. "worker", "fast", "guard") */
   name: string;
@@ -64,6 +75,10 @@ export interface ModelProfile {
   temperature?: number;
   /** Maximum output tokens */
   maxTokens?: number;
+  /** Maximum context window size in tokens (used for compaction/budgeting) */
+  contextWindow?: number;
+  /** Optional token pricing (USD per 1M tokens) for cost estimation & budgets */
+  pricing?: ModelPricing;
   /** Reasoning effort hint (when supported by protocol/model) */
   reasoningEffort?: ReasoningEffort | string;
   /** Supported thinking/reasoning effort bounds detected at add/import time (empty array = does not support thinking effort) */
@@ -198,6 +213,8 @@ export interface TokenUsage {
   totalTokens: number;
   reasoningTokens?: number;
   cachedInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  estimatedCostUsd?: number;
 }
 
 export type UnifiedFinishReason =
@@ -362,6 +379,12 @@ export interface WorkerRunOptions {
   guardrailThreshold?: number;
   /** Overall or per-request timeout override in ms */
   timeoutMs?: number;
+  /** Optional wall-clock duration budget across the full worker run in ms */
+  maxDurationMs?: number;
+  /** Optional cumulative token budget across the worker run */
+  maxTotalTokens?: number;
+  /** Optional estimated USD cost cap across the worker run */
+  maxCostUsd?: number;
   /** Optional human-readable label (useful for parallel tasks) */
   label?: string;
   /** Optional abort signal */
@@ -445,6 +468,9 @@ export interface ParallelTaskSpec {
   guardrailModel?: string;
   guardrailThreshold?: number;
   timeoutMs?: number;
+  maxDurationMs?: number;
+  maxTotalTokens?: number;
+  maxCostUsd?: number;
   label?: string;
 }
 
@@ -513,6 +539,11 @@ export interface RemoteModelEntry {
   displayName?: string;
   ownedBy?: string;
   supportedThinkingLevels?: ReasoningEffort[];
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  pricing?: ModelPricing;
+  supportsTools?: boolean;
+  supportsVision?: boolean;
 }
 
 export interface FetchRemoteModelsResult {
@@ -566,4 +597,25 @@ export interface MagpieStatus {
   models: MagpieModelEntry[];
   providers: MagpieProviderEntry[];
   error?: string;
+}
+
+// ============================================================================
+// Doctor Diagnostics IR
+// ============================================================================
+
+export interface DoctorCheckItem {
+  id: string;
+  label: string;
+  status: "pass" | "warn" | "fail";
+  detail: string;
+  fixHint?: string;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  checkedAt: string;
+  nodeVersion: string;
+  dataDir: string;
+  pluginDir: string;
+  checks: DoctorCheckItem[];
 }

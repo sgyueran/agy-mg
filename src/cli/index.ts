@@ -3,6 +3,9 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+// @ts-expect-error The published standalone installer is JavaScript without declarations.
+import { installPlugin as installPluginBundle } from "../../scripts/install-plugin.mjs";
+import { runDoctor } from "../config/doctor.js";
 import { buildMagpieModelProfiles, detectMagpie } from "../config/magpie.js";
 import { MODEL_PRESETS, createProfileFromPreset } from "../config/presets.js";
 import {
@@ -24,6 +27,7 @@ import {
 } from "../protocols/index.js";
 import type {
   CliPresetType,
+  DoctorReport,
   EngineType,
   ModelProfile,
   ProtocolType,
@@ -37,8 +41,9 @@ import {
   runSystemOneDecision,
 } from "../worker/dispatcher.js";
 import { getRun, listRuns } from "../worker/session-store.js";
+import { aggregateUsageStats, type UsageBucket } from "../worker/usage-stats.js";
 
-const CLI_VERSION = "0.2.0";
+const CLI_VERSION = "0.3.0";
 
 export interface CliIo {
   stdout: (text: string) => void;
@@ -89,11 +94,27 @@ const VALUE_FLAGS = new Set([
   "state",
   "question",
   "image-url",
+  "target",
+  "writable-path",
+  "image",
+  "since",
+  "max-cost-usd",
+  "max-tokens-budget",
+  "max-duration-ms",
   "only",
   "prefix",
   "limit",
   "label",
 ]);
+
+const ENUM_FLAGS: Record<string, readonly string[]> = {
+  policy: ["read-only", "workspace-write", "full"] satisfies ToolPolicy[],
+  protocol: ["openai", "responses", "anthropic", "gemini", "system_one"] satisfies ProtocolType[],
+  engine: ["agent", "direct", "cli"] satisfies EngineType[],
+  dialect: ["auto", "systemone", "decisions"] satisfies SystemOneDialect[],
+  "cli-preset": ["claude", "codex", "opencode", "custom"] satisfies CliPresetType[],
+  "prompt-mode": ["arg", "stdin"],
+};
 
 function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
@@ -129,8 +150,8 @@ function parseArgs(argv: string[]): ParsedArgs {
         pushFlag(key, val);
       } else if (VALUE_FLAGS.has(raw)) {
         const next = argv[i + 1];
-        if (next === undefined) {
-          throw new Error(`Flag "--${raw}" requires a value.`);
+        if (next === undefined || next.startsWith("--")) {
+          throw new Error(`Flag "--${raw}" requires a value`);
         }
         pushFlag(raw, next);
         i++;
@@ -218,8 +239,10 @@ function formatHelp(): string {
       选项: --cwd <dir> --plan "<plan>" --policy <read-only|workspace-write|full>
             --session <id> --max-steps <n> --guardrail <model>
             --guardrail-threshold <n> --file <path> --timeout-ms <n> --label <name>
+            --writable-path <path> --image <path>
+            --max-cost-usd <n> --max-tokens-budget <n> --max-duration-ms <n>
 
-  ask <model> "<prompt>" [--system "<prompt>"] [--temperature <n>] [--max-tokens <n>]
+  ask <model> "<prompt>" [--system "<prompt>"] [--temperature <n>] [--max-tokens <n>] [--image <path>]
       向已配置模型发送单轮直连提问（不启用工具循环）。
 
   decide <model> --state "<text>" --question '<json>' [--question '<json>' ...] [--dialect <auto|systemone|decisions>]
@@ -227,6 +250,12 @@ function formatHelp(): string {
 
   runs [runId] [--limit <n>]
       列出近期模型运行记录，或查看指定 runId 的完整轨迹详情。
+
+  usage [--since <days>] [--limit <n>]
+      汇总近期运行的 Token 用量、缓存命中率、p50/p95 延迟与预估费用（USD）。
+
+  doctor [--target <dir>] [--probe]
+      自检运行环境、插件安装完整性、模型环境变量与角色绑定（--probe 可附加连通性探测）。
 
   install-plugin [--target <dir>]
       将预构建的 agy-mg 插件安装到 Antigravity 插件目录（默认: ~/.gemini/config/plugins/agy-mg）。
@@ -322,6 +351,9 @@ async function handleModels(
       const cliPreset = getFlag(parsed, "cli-preset") as CliPresetType | undefined;
       const promptMode = getFlag(parsed, "prompt-mode") as "arg" | "stdin" | undefined;
 
+      const resolvedCliPreset = cliPreset ?? base.cliBridge?.preset;
+      const defaultPromptMode: "arg" | "stdin" =
+        resolvedCliPreset === "claude" || resolvedCliPreset === "codex" ? "stdin" : "arg";
       const cliBridge =
         engine === "cli" || cliCommand || cliArgsRaw || cliPreset
           ? {
@@ -330,8 +362,8 @@ async function handleModels(
                 ? cliArgsRaw.split(/\s+/).filter(Boolean)
                 : base.cliBridge?.args,
               env: base.cliBridge?.env,
-              promptMode: promptMode ?? base.cliBridge?.promptMode ?? "arg",
-              preset: cliPreset ?? base.cliBridge?.preset,
+              promptMode: promptMode ?? base.cliBridge?.promptMode ?? defaultPromptMode,
+              preset: resolvedCliPreset,
               timeoutMs:
                 getNumberFlag(parsed, "timeout-ms") ?? base.cliBridge?.timeoutMs,
             }
@@ -581,6 +613,19 @@ async function handleRun(
   const writablePaths = getFlags(parsed, "writable-path");
   const images = getFlags(parsed, "image");
 
+  const maxCostUsd = getNumberFlag(parsed, "max-cost-usd");
+  const maxTotalTokens = getNumberFlag(parsed, "max-tokens-budget");
+  const maxDurationMs = getNumberFlag(parsed, "max-duration-ms");
+  if (maxCostUsd !== undefined && maxCostUsd <= 0) {
+    throw new Error('Flag "--max-cost-usd" must be a positive number.');
+  }
+  if (maxTotalTokens !== undefined && maxTotalTokens <= 0) {
+    throw new Error('Flag "--max-tokens-budget" must be a positive number.');
+  }
+  if (maxDurationMs !== undefined && maxDurationMs <= 0) {
+    throw new Error('Flag "--max-duration-ms" must be a positive number.');
+  }
+
   const result = await dispatchWorker(config, dataDir, {
     model,
     task,
@@ -595,6 +640,9 @@ async function handleRun(
     guardrailModel: getFlag(parsed, "guardrail"),
     guardrailThreshold: getNumberFlag(parsed, "guardrail-threshold"),
     timeoutMs: getNumberFlag(parsed, "timeout-ms"),
+    maxCostUsd,
+    maxTotalTokens,
+    maxDurationMs,
     label: getFlag(parsed, "label"),
   });
 
@@ -603,9 +651,13 @@ async function handleRun(
     cached > 0 && result.usage.inputTokens > 0
       ? ` cache=${Math.min(100, (cached / result.usage.inputTokens) * 100).toFixed(1)}%`
       : "";
+  const costPart =
+    typeof result.usage.estimatedCostUsd === "number" && result.usage.estimatedCostUsd > 0
+      ? ` cost=$${result.usage.estimatedCostUsd.toFixed(4)}`
+      : "";
   const textLines = [
     `[${result.status}] ${result.model} (${result.protocol}/${result.engine}) | runId=${result.runId} | sessionId=${result.sessionId}`,
-    `steps=${result.totalSteps} duration=${result.durationMs}ms tokens=${result.usage.totalTokens}${cachePart}`,
+    `steps=${result.totalSteps} duration=${result.durationMs}ms tokens=${result.usage.totalTokens}${cachePart}${costPart}`,
     ...(result.fallbacks?.length ? [`fallbacks=${result.fallbacks.join(" ; ")}`] : []),
     "",
     result.summary,
@@ -765,24 +817,103 @@ async function handleRuns(
   return 0;
 }
 
-async function copyDirTree(
-  srcDir: string,
-  destDir: string,
-  copiedFiles: string[],
-  rootTarget: string,
-): Promise<void> {
-  await fsp.mkdir(destDir, { recursive: true });
-  const entries = await fsp.readdir(srcDir, { withFileTypes: true });
-  for (const entry of entries) {
-    const srcPath = path.join(srcDir, entry.name);
-    const destPath = path.join(destDir, entry.name);
-    if (entry.isDirectory()) {
-      await copyDirTree(srcPath, destPath, copiedFiles, rootTarget);
-    } else if (entry.isFile()) {
-      await fsp.copyFile(srcPath, destPath);
-      copiedFiles.push(path.relative(rootTarget, destPath).replace(/\\/g, "/"));
+function formatDoctorText(report: DoctorReport): string {
+  const statusIcon: Record<DoctorReport["checks"][number]["status"], string> = {
+    pass: "[PASS]",
+    warn: "[WARN]",
+    fail: "[FAIL]",
+  };
+  const lines = [
+    `agy-mg doctor — ${report.ok ? "OK" : "ISSUES FOUND"} (node ${report.nodeVersion})`,
+    `dataDir:   ${report.dataDir}`,
+    `pluginDir: ${report.pluginDir}`,
+    "",
+  ];
+  for (const check of report.checks) {
+    lines.push(`${statusIcon[check.status]} ${check.label}: ${check.detail}`);
+    if (check.fixHint) {
+      lines.push(`       Fix: ${check.fixHint}`);
     }
   }
+  return lines.join("\n");
+}
+
+function formatDurationCompact(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0ms";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatCostCompact(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return "$0.0000";
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(3)}`;
+}
+
+function formatUsageRow(b: UsageBucket): string {
+  const lat = `${formatDurationCompact(b.p50DurationMs)}/${formatDurationCompact(b.p95DurationMs)}`;
+  return [
+    b.key,
+    `${b.runs} (${b.completed}ok/${b.failed}err)`,
+    `${b.totalTokens} (in=${b.inputTokens}, out=${b.outputTokens})`,
+    `${b.cacheHitRate.toFixed(1)}%`,
+    lat,
+    formatCostCompact(b.estimatedCostUsd),
+  ].join("\t");
+}
+
+async function handleDoctor(
+  parsed: ParsedArgs,
+  dataDir: string,
+  asJson: boolean,
+  io: CliIo,
+): Promise<number> {
+  const pluginDir = getPluginTarget(parsed);
+  const probeNetwork = parsed.booleans.has("probe");
+  const report = await runDoctor({ dataDir, pluginDir, probeNetwork });
+  writeOut(io, asJson, report, formatDoctorText(report));
+  return report.ok ? 0 : 1;
+}
+
+async function handleUsage(
+  parsed: ParsedArgs,
+  dataDir: string,
+  asJson: boolean,
+  io: CliIo,
+): Promise<number> {
+  const sinceDays = getNumberFlag(parsed, "since");
+  if (sinceDays !== undefined && sinceDays <= 0) {
+    throw new Error('Flag "--since" must be a positive number of days.');
+  }
+  const limit = getNumberFlag(parsed, "limit");
+  if (limit !== undefined && limit <= 0) {
+    throw new Error('Flag "--limit" must be a positive integer.');
+  }
+
+  const report = await aggregateUsageStats(dataDir, { sinceDays, limit });
+  const scope = sinceDays !== undefined ? `last ${sinceDays}d` : "all recent runs";
+  const t = report.totals;
+  const lines = [
+    `agy-mg usage (${scope}) — ${report.totalRuns} run(s)`,
+    `Totals: runs=${t.runs} (ok=${t.completed}, failed=${t.failed}, fallbacks=${t.fallbacks}) | tokens=${t.totalTokens} (in=${t.inputTokens}, out=${t.outputTokens}, cached=${t.cachedInputTokens}, cacheWrite=${t.cacheCreationInputTokens}) | cacheHit=${t.cacheHitRate.toFixed(1)}% | p50/p95=${formatDurationCompact(t.p50DurationMs)}/${formatDurationCompact(t.p95DurationMs)} | estCost=${formatCostCompact(t.estimatedCostUsd)}`,
+  ];
+  if (report.byModel.length > 0) {
+    lines.push(
+      "",
+      "MODEL\tRUNS\tTOKENS\tCACHE_HIT\tP50/P95\tEST_COST",
+      ...report.byModel.map(formatUsageRow),
+    );
+  } else {
+    lines.push("", "No runs recorded in selected window.");
+  }
+  writeOut(io, asJson, report, lines.join("\n"));
+  return 0;
+}
+
+function getPluginTarget(parsed: ParsedArgs): string {
+  const target = getFlag(parsed, "target");
+  if (target === "") throw new Error('Flag "--target" requires a value');
+  return path.resolve(target ?? path.join(os.homedir(), ".gemini", "config", "plugins", "agy-mg"));
 }
 
 async function handleInstallPlugin(
@@ -790,51 +921,8 @@ async function handleInstallPlugin(
   asJson: boolean,
   io: CliIo,
 ): Promise<number> {
-  const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const pluginSrcDir = path.join(pkgRoot, "plugin");
-  const distSrcDir = path.join(pkgRoot, "dist");
-  const targetDir = path.resolve(
-    getFlag(parsed, "target") ??
-      path.join(os.homedir(), ".gemini", "config", "plugins", "agy-mg"),
-  );
-
-  for (const reqFile of [
-    path.join(pluginSrcDir, "plugin.json"),
-    path.join(distSrcDir, "mcp-server.mjs"),
-    path.join(distSrcDir, "cli.mjs"),
-    path.join(distSrcDir, "ui", "app.html"),
-  ]) {
-    const st = await fsp.stat(reqFile).catch(() => undefined);
-    if (!st || !st.isFile() || st.size === 0) {
-      throw new Error(
-        `Missing required bundle file "${reqFile}". If running from source, execute "npm run build" first.`,
-      );
-    }
-  }
-
-  await fsp.mkdir(targetDir, { recursive: true });
-  for (const managedSubdir of ["dist", "hooks", "rules", "skills", "assets"]) {
-    await fsp.rm(path.join(targetDir, managedSubdir), {
-      recursive: true,
-      force: true,
-    });
-  }
-
-  const copiedFiles: string[] = [];
-  await copyDirTree(pluginSrcDir, targetDir, copiedFiles, targetDir);
-  await copyDirTree(distSrcDir, path.join(targetDir, "dist"), copiedFiles, targetDir);
-
-  if (process.platform !== "win32") {
-    for (const rel of [
-      "dist/mcp-server.mjs",
-      "dist/cli.mjs",
-      "hooks/pre-invocation.mjs",
-    ]) {
-      await fsp.chmod(path.join(targetDir, rel), 0o755).catch(() => undefined);
-    }
-  }
-
-  copiedFiles.sort();
+  const targetDir = getPluginTarget(parsed);
+  const copiedFiles: string[] = await installPluginBundle(targetDir);
   const text = [
     `[agy-mg] Installed plugin v${CLI_VERSION} to: ${targetDir}`,
     `Copied ${copiedFiles.length} files:`,
@@ -851,12 +939,28 @@ async function handleUninstallPlugin(
   asJson: boolean,
   io: CliIo,
 ): Promise<number> {
-  const targetDir = path.resolve(
-    getFlag(parsed, "target") ??
-      path.join(os.homedir(), ".gemini", "config", "plugins", "agy-mg"),
-  );
-  const exists = await fsp.stat(targetDir).then(() => true, () => false);
-  if (exists) {
+  const targetDir = getPluginTarget(parsed);
+  const target = await fsp.lstat(targetDir).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== "ENOENT") throw err;
+    return undefined;
+  });
+  const exists = target !== undefined;
+  if (target) {
+    const refusal = `Refusing to uninstall "${targetDir}": not an agy-mg plugin directory`;
+    if (!target.isDirectory()) throw new Error(refusal);
+
+    const manifestPath = path.join(targetDir, "plugin.json");
+    let manifest: { name?: unknown } | null;
+    try {
+      manifest = JSON.parse(await fsp.readFile(manifestPath, "utf8"));
+    } catch (err) {
+      if (err instanceof SyntaxError) throw new Error(`${refusal} (invalid plugin.json).`);
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new Error(`${refusal} (missing plugin.json).`);
+      }
+      throw err;
+    }
+    if (manifest?.name !== "agy-mg") throw new Error(`${refusal} (incorrect plugin.json name).`);
     await fsp.rm(targetDir, { recursive: true, force: true });
   }
   const text = exists
@@ -885,6 +989,30 @@ export async function runCli(
       return 0;
     }
 
+    for (const [name, allowed] of Object.entries(ENUM_FLAGS)) {
+      for (const value of getFlags(parsed, name)) {
+        if (!allowed.includes(value)) {
+          throw new Error(`Flag "--${name}" must be one of ${allowed.join("|")}, got "${value}".`);
+        }
+      }
+    }
+
+    if (
+      (command === "install-plugin" ||
+        command === "uninstall-plugin" ||
+        command === "doctor" ||
+        command === "usage") &&
+      parsed.positionals.length > 1
+    ) {
+      const usageHint =
+        command === "doctor"
+          ? "agy-mg doctor [--target <dir>] [--probe]"
+          : command === "usage"
+            ? "agy-mg usage [--since <days>] [--limit <n>]"
+            : `agy-mg ${command} [--target <dir>]`;
+      throw new Error(`Unexpected positional argument "${parsed.positionals[1]}". Usage: ${usageHint}`);
+    }
+
     const dataDir = resolveDataDir(
       getFlag(parsed, "data-dir") ?? getFlag(parsed, "data_dir"),
     );
@@ -902,6 +1030,10 @@ export async function runCli(
         return await handleDecide(parsed, dataDir, asJson, io);
       case "runs":
         return await handleRuns(parsed, dataDir, asJson, io);
+      case "doctor":
+        return await handleDoctor(parsed, dataDir, asJson, io);
+      case "usage":
+        return await handleUsage(parsed, dataDir, asJson, io);
       case "install-plugin":
         return await handleInstallPlugin(parsed, asJson, io);
       case "uninstall-plugin":

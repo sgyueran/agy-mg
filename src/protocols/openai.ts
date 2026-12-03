@@ -18,7 +18,36 @@ import {
 import { toImageDataUriOrUrl } from "./images.js";
 
 const OPENAI_DEFAULT_PATH = "/v1/chat/completions";
-const MAX_COMPLETION_TOKENS_MODEL_RE = /^(?:o[134](?:[-.]|$)|gpt-5(?:[-.]|$))/i;
+const MAX_COMPLETION_TOKENS_MODEL_RE =
+  /(?:^|\/)(?:o[134](?:[-.]|$)|gpt-5(?:[-.]|$))/i;
+
+interface OpenAiEndpointQuirks {
+  noStreamOptions?: boolean;
+  noTemperature?: boolean;
+  useMaxCompletionTokens?: boolean;
+  useMaxTokens?: boolean;
+  noReasoningEffort?: boolean;
+  noReasoningContent?: boolean;
+}
+
+const MAX_QUIRKS_CACHE_ENTRIES = 512;
+const endpointQuirksCache = new Map<string, OpenAiEndpointQuirks>();
+
+export function clearOpenAiQuirksCache(): void {
+  endpointQuirksCache.clear();
+}
+
+function getQuirksKey(profile: Pick<ModelProfile, "baseUrl" | "modelId">): string {
+  return `${profile.baseUrl.trim().replace(/\/+$/, "").toLowerCase()}|${profile.modelId.trim().toLowerCase()}`;
+}
+
+function saveQuirks(key: string, quirks: OpenAiEndpointQuirks): void {
+  if (!endpointQuirksCache.has(key) && endpointQuirksCache.size >= MAX_QUIRKS_CACHE_ENTRIES) {
+    const oldest = endpointQuirksCache.keys().next().value;
+    if (oldest !== undefined) endpointQuirksCache.delete(oldest);
+  }
+  endpointQuirksCache.set(key, quirks);
+}
 
 interface OpenAiChatMessagePayload {
   role: "system" | "user" | "assistant" | "tool";
@@ -115,11 +144,13 @@ function isOfficialOpenAiHost(baseUrl: string): boolean {
   }
 }
 
-function shouldUseMaxCompletionTokens(profile: ModelProfile): boolean {
-  if (!MAX_COMPLETION_TOKENS_MODEL_RE.test(profile.modelId.trim())) {
-    return false;
-  }
-  return isOfficialOpenAiHost(profile.baseUrl);
+function shouldUseMaxCompletionTokens(
+  profile: ModelProfile,
+  quirks?: OpenAiEndpointQuirks,
+): boolean {
+  if (quirks?.useMaxTokens) return false;
+  if (quirks?.useMaxCompletionTokens) return true;
+  return MAX_COMPLETION_TOKENS_MODEL_RE.test(profile.modelId.trim());
 }
 
 function mapMessages(
@@ -287,7 +318,13 @@ export async function invokeOpenAi(
   const systemPrompt =
     request.systemPrompt !== undefined ? request.systemPrompt : profile.systemPrompt;
 
-  const includeReasoningContent = !isOfficialOpenAiHost(profile.baseUrl);
+  const quirksKey = getQuirksKey(profile);
+  const quirks: OpenAiEndpointQuirks = {
+    ...(endpointQuirksCache.get(quirksKey) ?? {}),
+  };
+
+  let includeReasoningContent =
+    !isOfficialOpenAiHost(profile.baseUrl) && !quirks.noReasoningContent;
   const payload: Record<string, unknown> = {
     model: profile.modelId,
     messages: mapMessages(request.messages, systemPrompt, includeReasoningContent),
@@ -316,13 +353,13 @@ export async function invokeOpenAi(
   }
 
   const temperature = request.temperature ?? profile.temperature;
-  if (temperature !== undefined) {
+  if (temperature !== undefined && !quirks.noTemperature) {
     payload.temperature = temperature;
   }
 
   const maxTokens = request.maxTokens ?? profile.maxTokens;
   if (maxTokens !== undefined) {
-    if (shouldUseMaxCompletionTokens(profile)) {
+    if (shouldUseMaxCompletionTokens(profile, quirks)) {
       payload.max_completion_tokens = maxTokens;
     } else {
       payload.max_tokens = maxTokens;
@@ -330,14 +367,20 @@ export async function invokeOpenAi(
   }
 
   const reasoningEffort = request.reasoningEffort ?? profile.reasoningEffort;
-  if (reasoningEffort !== undefined && reasoningEffort !== "") {
+  if (
+    reasoningEffort !== undefined &&
+    reasoningEffort !== "" &&
+    !quirks.noReasoningEffort
+  ) {
     payload.reasoning_effort = reasoningEffort;
   }
 
   const wantStream = request.stream !== false;
   if (wantStream) {
     payload.stream = true;
-    payload.stream_options = { include_usage: true };
+    if (!quirks.noStreamOptions) {
+      payload.stream_options = { include_usage: true };
+    }
   }
 
   const baseHeaders: Record<string, string> = {
@@ -352,25 +395,10 @@ export async function invokeOpenAi(
 
   const startMs = Date.now();
   const timeoutMs = request.timeoutMs ?? profile.timeoutMs;
+  const maxCompatRetries = 2;
   let result;
-  try {
-    result = await postJsonOrSse<OpenAiChatResponse>(url, payload, {
-      provider: "openai",
-      headers: merged,
-      apiKey,
-      timeoutMs,
-      idleTimeoutMs: timeoutMs,
-      signal,
-    });
-  } catch (err) {
-    // Some OpenAI-compatible gateways reject `stream_options` with HTTP 400; retry once without it.
-    if (
-      wantStream &&
-      err instanceof ProtocolError &&
-      err.status === 400 &&
-      /stream_options/i.test(err.message)
-    ) {
-      delete payload.stream_options;
+  for (let compatAttempt = 0; ; compatAttempt++) {
+    try {
       result = await postJsonOrSse<OpenAiChatResponse>(url, payload, {
         provider: "openai",
         headers: merged,
@@ -379,8 +407,71 @@ export async function invokeOpenAi(
         idleTimeoutMs: timeoutMs,
         signal,
       });
-    } else {
-      throw err;
+      break;
+    } catch (err) {
+      if (
+        compatAttempt >= maxCompatRetries ||
+        !(err instanceof ProtocolError) ||
+        err.status !== 400
+      ) {
+        throw err;
+      }
+
+      const errText = `${err.message} ${err.snippet ?? ""}`;
+      let mutated = false;
+
+      if ("stream_options" in payload && /stream_options/i.test(errText)) {
+        delete payload.stream_options;
+        quirks.noStreamOptions = true;
+        mutated = true;
+      }
+      if ("temperature" in payload && /\btemperature\b/i.test(errText)) {
+        delete payload.temperature;
+        quirks.noTemperature = true;
+        mutated = true;
+      }
+      if (
+        "max_tokens" in payload &&
+        (/max_completion_tokens/i.test(errText) ||
+          (/\bmax_tokens\b/i.test(errText) &&
+            /unsupported|not supported|invalid|deprecated|use\s+['"`]?max_completion_tokens/i.test(
+              errText,
+            )))
+      ) {
+        payload.max_completion_tokens = payload.max_tokens;
+        delete payload.max_tokens;
+        quirks.useMaxCompletionTokens = true;
+        quirks.useMaxTokens = false;
+        mutated = true;
+      } else if (
+        "max_completion_tokens" in payload &&
+        /max_completion_tokens/i.test(errText)
+      ) {
+        payload.max_tokens = payload.max_completion_tokens;
+        delete payload.max_completion_tokens;
+        quirks.useMaxTokens = true;
+        quirks.useMaxCompletionTokens = false;
+        mutated = true;
+      }
+      if (
+        "reasoning_effort" in payload &&
+        /reasoning_effort/i.test(errText)
+      ) {
+        delete payload.reasoning_effort;
+        quirks.noReasoningEffort = true;
+        mutated = true;
+      }
+      if (includeReasoningContent && /reasoning_content/i.test(errText)) {
+        includeReasoningContent = false;
+        quirks.noReasoningContent = true;
+        payload.messages = mapMessages(request.messages, systemPrompt, false);
+        mutated = true;
+      }
+
+      if (!mutated) {
+        throw err;
+      }
+      saveQuirks(quirksKey, quirks);
     }
   }
 
@@ -391,6 +482,7 @@ export async function invokeOpenAi(
       number,
       { id: string; name: string; rawArguments: string }
     >();
+    let lastToolIndex: number | undefined;
     let fnCallName = "";
     let fnCallArgs = "";
     let rawFinishReason: string | undefined;
@@ -446,7 +538,20 @@ export async function invokeOpenAi(
 
       if (Array.isArray(delta.tool_calls)) {
         for (const tc of delta.tool_calls) {
-          const idx = typeof tc.index === "number" ? tc.index : toolAcc.size;
+          let idx: number;
+          if (typeof tc.index === "number") {
+            idx = tc.index;
+          } else if (tc.id) {
+            const matched = Array.from(toolAcc.entries()).find(
+              ([, entry]) => entry.id === tc.id,
+            );
+            idx = matched ? matched[0] : toolAcc.size;
+          } else if (lastToolIndex !== undefined) {
+            idx = lastToolIndex;
+          } else {
+            idx = toolAcc.size;
+          }
+          lastToolIndex = idx;
           const existing = toolAcc.get(idx) ?? {
             id: tc.id || `call_${idx}`,
             name: "",

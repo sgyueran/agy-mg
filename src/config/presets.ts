@@ -139,8 +139,8 @@ export const MODEL_PRESETS: ModelPreset[] = [
       toolPolicy: "workspace-write",
       cliBridge: {
         command: "claude",
-        args: ["-p", "{{prompt}}", "--output-format", "text"],
-        promptMode: "arg",
+        args: ["-p", "--output-format", "text"],
+        promptMode: "stdin",
         preset: "claude",
         timeoutMs: 300_000,
       },
@@ -163,8 +163,8 @@ export const MODEL_PRESETS: ModelPreset[] = [
       toolPolicy: "workspace-write",
       cliBridge: {
         command: "codex",
-        args: ["exec", "{{prompt}}"],
-        promptMode: "arg",
+        args: ["exec", "-"],
+        promptMode: "stdin",
         preset: "codex",
         timeoutMs: 300_000,
       },

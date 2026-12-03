@@ -1,5 +1,8 @@
+import fs from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   ProtocolError,
@@ -7,11 +10,23 @@ import {
   fetchRemoteModels,
   invokeModel,
   joinEndpointUrl,
+  postJson,
   postSse,
   sanitizeGeminiSchema,
   testModelConnection,
   testModelToolCalling,
 } from "../src/protocols/index.js";
+import {
+  MAX_RETRY_AFTER_MS,
+  computeRetryDelayMs,
+  parseSseStream,
+  postJsonOrSse,
+} from "../src/protocols/http.js";
+import { clearOpenAiQuirksCache } from "../src/protocols/openai.js";
+import {
+  inferImageMimeType,
+  resolveImageAttachments,
+} from "../src/protocols/images.js";
 import type { ModelProfile, SystemOneRequest, UnifiedRequest } from "../src/types.js";
 
 interface RecordedRequest {
@@ -427,7 +442,8 @@ describe("OpenAI Responses API protocol", () => {
     expect(requests[0].headers.authorization).toBe("Bearer sk-resp-key-12345");
     expect(requests[0].body.instructions).toBe("Follow the plan.");
     expect(requests[0].body.max_output_tokens).toBe(4096);
-    expect(requests[0].body.reasoning).toEqual({ effort: "high" });
+    expect(requests[0].body.reasoning).toEqual({ effort: "high", summary: "auto" });
+    expect(requests[0].body.temperature).toBeUndefined();
     expect(requests[0].body.tool_choice).toEqual({
       type: "function",
       name: "search_files",
@@ -550,7 +566,14 @@ describe("Anthropic Messages API protocol", () => {
     expect(requests[0].url).toBe("/v1/messages");
     expect(requests[0].headers["anthropic-version"]).toBe("2023-06-01");
     expect(requests[0].headers["x-api-key"]).toBe("sk-ant-secret-7777");
-    expect(requests[0].body.system).toBe("Be concise.");
+    // Prompt caching defaults to enabled when enablePromptCache is omitted
+    expect(requests[0].body.system).toEqual([
+      {
+        type: "text",
+        text: "Be concise.",
+        cache_control: { type: "ephemeral" },
+      },
+    ]);
     expect(requests[0].body.max_tokens).toBe(4096);
     expect(requests[0].body.thinking).toEqual({ type: "enabled", budget_tokens: 2048 });
     // Temperature must be omitted when extended thinking is enabled
@@ -572,6 +595,7 @@ describe("Anthropic Messages API protocol", () => {
           tool_use_id: "toolu_2",
           content: "ENOENT",
           is_error: true,
+          cache_control: { type: "ephemeral" },
         },
       ],
     });
@@ -587,11 +611,231 @@ describe("Anthropic Messages API protocol", () => {
       },
     ]);
     expect(result.usage).toEqual({
-      inputTokens: 300,
+      inputTokens: 400,
       outputTokens: 95,
-      totalTokens: 395,
+      totalTokens: 495,
       cachedInputTokens: 100,
     });
+  });
+
+  it("sends plain string system and omits cache_control when enablePromptCache is false", async () => {
+    routeHandler = (_req, res) => {
+      sendJson(res, 200, {
+        id: "msg_nocache",
+        model: "claude-sonnet-4-5",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "ok" }],
+      });
+    };
+
+    const profile = makeProfile({
+      protocol: "anthropic",
+      baseUrl: `${baseUrl}/v1`,
+      modelId: "claude-sonnet-4-5",
+    });
+
+    await invokeModel(profile, "sk-ant-test", {
+      systemPrompt: "Plain system prompt.",
+      enablePromptCache: false,
+      tools: [
+        {
+          name: "read_file",
+          description: "Read file",
+          parameters: { properties: { path: { type: "string" } } },
+        },
+      ],
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+    expect(requests[0].body.system).toBe("Plain system prompt.");
+    const sentTools = requests[0].body.tools as Array<Record<string, unknown>>;
+    expect(sentTools[0].cache_control).toBeUndefined();
+    const sentMsgs = requests[0].body.messages as Array<{
+      role: string;
+      content: Array<Record<string, unknown>>;
+    }>;
+    expect(sentMsgs[0].content[0].cache_control).toBeUndefined();
+  });
+
+  it("accounts for cache_creation_input_tokens and cache_read_input_tokens in JSON and SSE responses", async () => {
+    // Non-streaming JSON response
+    routeHandler = (_req, res) => {
+      sendJson(res, 200, {
+        id: "msg_usage_json",
+        model: "claude-sonnet-4-5",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "json ok" }],
+        usage: {
+          input_tokens: 100,
+          cache_read_input_tokens: 800,
+          cache_creation_input_tokens: 300,
+          output_tokens: 50,
+        },
+      });
+    };
+
+    const profile = makeProfile({
+      protocol: "anthropic",
+      baseUrl: `${baseUrl}/v1`,
+      modelId: "claude-sonnet-4-5",
+    });
+
+    const jsonRes = await invokeModel(profile, "sk-ant-test", {
+      stream: false,
+      messages: [{ role: "user", content: "count tokens" }],
+    });
+
+    expect(jsonRes.usage).toEqual({
+      inputTokens: 1200,
+      outputTokens: 50,
+      totalTokens: 1250,
+      cachedInputTokens: 800,
+      cacheCreationInputTokens: 300,
+    });
+    expect(jsonRes.usage!.cachedInputTokens!).toBeLessThanOrEqual(
+      jsonRes.usage!.inputTokens,
+    );
+
+    // Streaming SSE response
+    routeHandler = (_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(
+        `event: message_start\ndata: ${JSON.stringify({
+          type: "message_start",
+          message: {
+            id: "msg_usage_sse",
+            model: "claude-sonnet-4-5",
+            usage: {
+              input_tokens: 50,
+              cache_read_input_tokens: 900,
+              cache_creation_input_tokens: 250,
+            },
+          },
+        })}\n\n`,
+      );
+      res.write(
+        `event: content_block_start\ndata: ${JSON.stringify({
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "text", text: "" },
+        })}\n\n`,
+      );
+      res.write(
+        `event: content_block_delta\ndata: ${JSON.stringify({
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text: "sse ok" },
+        })}\n\n`,
+      );
+      res.write(
+        `event: message_delta\ndata: ${JSON.stringify({
+          type: "message_delta",
+          delta: { stop_reason: "end_turn" },
+          usage: { output_tokens: 40 },
+        })}\n\n`,
+      );
+      res.end();
+    };
+
+    const sseRes = await invokeModel(profile, "sk-ant-test", {
+      stream: true,
+      messages: [{ role: "user", content: "count sse tokens" }],
+    });
+
+    expect(sseRes.usage).toEqual({
+      inputTokens: 1200,
+      outputTokens: 40,
+      totalTokens: 1240,
+      cachedInputTokens: 900,
+      cacheCreationInputTokens: 250,
+    });
+    expect(sseRes.usage!.cachedInputTokens!).toBeLessThanOrEqual(
+      sseRes.usage!.inputTokens,
+    );
+  });
+
+  it("sanitizes thinkingBlocks when thinking is disabled or unsigned, and clamps max thinking budget safely", async () => {
+    routeHandler = (_req, res) => {
+      sendJson(res, 200, {
+        id: "msg_think_sanitize",
+        model: "claude-sonnet-4-5",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "sanitized" }],
+      });
+    };
+
+    const baseProfile = makeProfile({
+      protocol: "anthropic",
+      baseUrl: `${baseUrl}/v1`,
+      modelId: "claude-sonnet-4-5",
+    });
+
+    const historyWithThinking: UnifiedRequest["messages"] = [
+      { role: "user", content: "Step 1" },
+      {
+        role: "assistant",
+        content: "Answer 1",
+        thinkingBlocks: [
+          { type: "thinking", thinking: "Signed thought", signature: "sig_valid" },
+          { type: "thinking", thinking: "Unsigned thought" },
+          { type: "thinking", thinking: "Blank sig", signature: "   " },
+          { type: "redacted_thinking", data: "opaque_blob" },
+        ],
+      },
+      { role: "user", content: "Step 2" },
+    ];
+
+    // 1. Thinking disabled -> all thinking & redacted_thinking blocks stripped
+    await invokeModel(baseProfile, "sk-ant-test", {
+      messages: historyWithThinking,
+    });
+    let sentMsgs = requests[0].body.messages as Array<{
+      role: string;
+      content: Array<Record<string, unknown>>;
+    }>;
+    expect(sentMsgs[1].content).toEqual([{ type: "text", text: "Answer 1" }]);
+
+    // 2. Thinking enabled -> only signed thinking & non-empty redacted_thinking preserved
+    await invokeModel(baseProfile, "sk-ant-test", {
+      reasoningEffort: "medium",
+      messages: historyWithThinking,
+    });
+    sentMsgs = requests[1].body.messages as Array<{
+      role: string;
+      content: Array<Record<string, unknown>>;
+    }>;
+    expect(sentMsgs[1].content).toEqual([
+      { type: "thinking", thinking: "Signed thought", signature: "sig_valid" },
+      { type: "redacted_thinking", data: "opaque_blob" },
+      { type: "text", text: "Answer 1" },
+    ]);
+
+    // 3. reasoningEffort="max" without explicit maxTokens does NOT exceed 32768
+    await invokeModel(baseProfile, "sk-ant-test", {
+      reasoningEffort: "max",
+      messages: [{ role: "user", content: "Think hard" }],
+    });
+    const maxReqBody = requests[2].body as {
+      max_tokens: number;
+      thinking: { type: string; budget_tokens: number };
+    };
+    expect(maxReqBody.max_tokens).toBeLessThanOrEqual(32_768);
+    expect(maxReqBody.thinking.budget_tokens).toBeLessThan(maxReqBody.max_tokens);
+    expect(maxReqBody.thinking.budget_tokens).toBe(31_744);
+    expect(maxReqBody.max_tokens).toBe(32_768);
+
+    // 4. Explicit maxTokens > 32768 is honored with full 32768 thinking budget
+    await invokeModel(baseProfile, "sk-ant-test", {
+      reasoningEffort: "max",
+      maxTokens: 64_000,
+      messages: [{ role: "user", content: "Think even harder" }],
+    });
+    const explicitMaxBody = requests[3].body as {
+      max_tokens: number;
+      thinking: { type: string; budget_tokens: number };
+    };
+    expect(explicitMaxBody.max_tokens).toBe(64_000);
+    expect(explicitMaxBody.thinking.budget_tokens).toBe(32_768);
   });
 
   it("supports Authorization Bearer auth when custom header or Bearer token is used", async () => {
@@ -684,6 +928,7 @@ describe("Google Gemini REST API protocol", () => {
     });
 
     const result = await invokeModel(profile, "AIzaSySecretGeminiKey999", {
+      stream: false,
       systemPrompt: "Verify carefully.",
       messages: [
         { role: "user", content: "Run tests" },
@@ -733,7 +978,7 @@ describe("Google Gemini REST API protocol", () => {
     }>;
     expect(contents[1]).toEqual({
       role: "model",
-      parts: [{ functionCall: { name: "read_file", args: { path: "package.json" } } }],
+      parts: [{ functionCall: { id: "tc_1", name: "read_file", args: { path: "package.json" } } }],
     });
     // Resolved function name via toolCallId and parsed JSON object response
     expect(contents[2]).toEqual({
@@ -741,6 +986,7 @@ describe("Google Gemini REST API protocol", () => {
       parts: [
         {
           functionResponse: {
+            id: "tc_1",
             name: "read_file",
             response: { scripts: { test: "vitest run" } },
           },
@@ -780,6 +1026,7 @@ describe("Google Gemini REST API protocol", () => {
     });
 
     await invokeModel(profile, "ya29.oauth-access-token-value", {
+      stream: false,
       messages: [{ role: "user", content: "hello" }],
     });
 
@@ -1093,18 +1340,31 @@ describe("testModelConnection", () => {
       expect(result.replyPreview).toBeTruthy();
     }
 
-    const cliResult = await testModelConnection(
+    const cliOk = await testModelConnection(
       makeProfile({
-        name: "claude-cli",
+        name: "node-cli",
         protocol: "anthropic",
         engine: "cli",
         baseUrl: "",
-        cliBridge: { command: "claude", promptMode: "arg" },
+        cliBridge: { command: process.execPath, promptMode: "stdin" },
       }),
       undefined,
     );
-    expect(cliResult.ok).toBe(true);
-    expect(cliResult.message).toContain("claude");
+    expect(cliOk.ok).toBe(true);
+    expect(cliOk.message).toContain(process.execPath);
+
+    const cliMissing = await testModelConnection(
+      makeProfile({
+        name: "missing-cli",
+        protocol: "anthropic",
+        engine: "cli",
+        baseUrl: "",
+        cliBridge: { command: "nonexistent-agy-mg-cli-xyz-999", promptMode: "stdin" },
+      }),
+      undefined,
+    );
+    expect(cliMissing.ok).toBe(false);
+    expect(cliMissing.error).toContain("nonexistent-agy-mg-cli-xyz-999");
   });
 });
 
@@ -1562,6 +1822,7 @@ describe("HTTP reliability, SSE parsing, and secret redaction", () => {
       protocol: "anthropic",
       baseUrl: `${baseUrl}/v1`,
       modelId: "claude-sonnet-4-5",
+      reasoningEffort: "low",
     });
 
     const result = await invokeModel(profile, "sk-ant-test", {
@@ -1623,6 +1884,8 @@ describe("HTTP reliability, SSE parsing, and secret redaction", () => {
       { type: "thinking", thinking: "Deep thought", signature: "sig_xyz_123" },
     ]);
     expect(result.usage?.cachedInputTokens).toBe(150);
+    expect(result.usage?.inputTokens).toBe(350);
+    expect(result.usage?.totalTokens).toBe(385);
   });
 
   it("supports Gemini SSE streaming, thoughtSignature round-trip, and inlineData images", async () => {
@@ -1698,7 +1961,7 @@ describe("HTTP reliability, SSE parsing, and secret redaction", () => {
       inlineData: { mimeType: "image/webp", data: "BBBB" },
     });
     expect(contents[1].parts[0]).toEqual({
-      functionCall: { name: "list_dir", args: {} },
+      functionCall: { id: "g_1", name: "list_dir", args: {} },
       thoughtSignature: "tsig_prev",
     });
 
@@ -1760,5 +2023,765 @@ describe("HTTP reliability, SSE parsing, and secret redaction", () => {
       code: "STREAM_ERROR",
       retryable: true,
     });
+  });
+
+  it("retries HTTP 529 overloaded responses and honors Retry-After clamping + equal jitter", async () => {
+    let attempts = 0;
+    routeHandler = (_req, res) => {
+      attempts++;
+      if (attempts <= 2) {
+        sendJson(
+          res,
+          529,
+          { error: { type: "overloaded_error", message: "Anthropic overloaded" } },
+          { "Retry-After": "0" },
+        );
+        return;
+      }
+      sendJson(res, 200, {
+        id: "msg_529_ok",
+        model: "claude-sonnet-4-5",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "recovered-from-529" }],
+      });
+    };
+
+    const profile = makeProfile({
+      protocol: "anthropic",
+      baseUrl: `${baseUrl}/v1`,
+      modelId: "claude-sonnet-4-5",
+    });
+
+    const res = await invokeModel(profile, "sk-ant-529", {
+      stream: false,
+      messages: [{ role: "user", content: "ping" }],
+    });
+
+    expect(attempts).toBe(3);
+    expect(res.text).toBe("recovered-from-529");
+
+    // Verify Retry-After honors values up to MAX_RETRY_AFTER_MS (10s) and clamps > 10s
+    expect(computeRetryDelayMs(0, "8", 200, 5_000)).toBe(8_000);
+    expect(computeRetryDelayMs(0, "60", 200, 5_000)).toBe(MAX_RETRY_AFTER_MS);
+    expect(computeRetryDelayMs(0, "0", 200, 5_000)).toBe(0);
+
+    // Verify equal jitter stays within [0.5x, 1.0x] of exponential cap
+    for (let i = 0; i < 20; i++) {
+      const d = computeRetryDelayMs(2, null, 200, 5_000); // exp = 800
+      expect(d).toBeGreaterThanOrEqual(400);
+      expect(d).toBeLessThanOrEqual(800);
+    }
+  });
+
+  it("retries TIMEOUT up to maxRetries and enforces timeout through non-SSE response body reads", async () => {
+    // 1. TIMEOUT retry succeeds on second attempt
+    let timeoutAttempts = 0;
+    routeHandler = (_req, res) => {
+      timeoutAttempts++;
+      if (timeoutAttempts === 1) {
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) sendJson(res, 200, { ok: true });
+        }, 1000);
+        res.on("close", () => clearTimeout(timer));
+        return;
+      }
+      sendJson(res, 200, { ok: true });
+    };
+
+    const retryRes = await postJson<{ ok: boolean }>(
+      `${baseUrl}/v1/test-timeout-retry`,
+      { ping: 1 },
+      { provider: "openai", headers: {}, timeoutMs: 80, maxRetries: 2 },
+    );
+    expect(timeoutAttempts).toBe(2);
+    expect(retryRes.attempts).toBe(2);
+    expect(retryRes.data).toEqual({ ok: true });
+
+    // 2. Non-SSE body timeout: headers arrive immediately as 200 application/json, body stalls
+    routeHandler = (_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"partial":');
+      const timer = setTimeout(() => {
+        if (!res.writableEnded) res.end("true}");
+      }, 2000);
+      res.on("close", () => clearTimeout(timer));
+    };
+
+    const startJson = Date.now();
+    await expect(
+      postJson(
+        `${baseUrl}/v1/stalled-body`,
+        { ping: 1 },
+        { provider: "openai", headers: {}, timeoutMs: 80, maxRetries: 0 },
+      ),
+    ).rejects.toMatchObject({
+      name: "ProtocolError",
+      code: "TIMEOUT",
+      retryable: true,
+    });
+    expect(Date.now() - startJson).toBeLessThan(1000);
+
+    const startDual = Date.now();
+    await expect(
+      postJsonOrSse(
+        `${baseUrl}/v1/stalled-body-dual`,
+        { ping: 1 },
+        { provider: "openai", headers: {}, timeoutMs: 80, maxRetries: 0 },
+      ),
+    ).rejects.toMatchObject({
+      name: "ProtocolError",
+      code: "TIMEOUT",
+      retryable: true,
+    });
+    expect(Date.now() - startDual).toBeLessThan(1000);
+  });
+
+  it("cancels SSE reader cleanly on idle timeout and enforces max SSE buffer cap", async () => {
+    // 1. Buffer cap overflow
+    const bigChunk = new TextEncoder().encode(`data: ${"x".repeat(2048)}`);
+    let overflowCancelled = false;
+    const overflowStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bigChunk);
+      },
+      cancel() {
+        overflowCancelled = true;
+      },
+    });
+
+    const consumeOverflow = async () => {
+      for await (const _ev of parseSseStream(overflowStream, {
+        provider: "test-sse",
+        maxBufferChars: 1024,
+      })) {
+        // should throw before yielding
+      }
+    };
+
+    await expect(consumeOverflow()).rejects.toMatchObject({
+      name: "ProtocolError",
+      code: "STREAM_BUFFER_OVERFLOW",
+      retryable: false,
+    });
+    expect(overflowCancelled).toBe(true);
+
+    // 2. Idle timeout cleanly cancels reader before releasing lock
+    let idleCancelled = false;
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start() {
+        // never enqueues or closes
+      },
+      cancel() {
+        idleCancelled = true;
+      },
+    });
+
+    const consumeIdle = async () => {
+      for await (const _ev of parseSseStream(stalledStream, {
+        provider: "test-sse",
+        idleTimeoutMs: 60,
+      })) {
+        // should timeout
+      }
+    };
+
+    await expect(consumeIdle()).rejects.toMatchObject({
+      name: "ProtocolError",
+      code: "TIMEOUT",
+      retryable: true,
+    });
+    expect(idleCancelled).toBe(true);
+
+    // 3. External AbortSignal cleanly cancels reader before releasing lock
+    let abortCancelled = false;
+    const abortableStream = new ReadableStream<Uint8Array>({
+      start() {
+        // stays open until aborted
+      },
+      cancel() {
+        abortCancelled = true;
+      },
+    });
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error("user cancelled")), 25);
+
+    const consumeAbort = async () => {
+      for await (const _ev of parseSseStream(abortableStream, {
+        provider: "test-sse",
+        signal: ac.signal,
+      })) {
+        // should abort
+      }
+    };
+
+    await expect(consumeAbort()).rejects.toMatchObject({
+      name: "ProtocolError",
+      code: "ABORTED",
+      retryable: false,
+    });
+    expect(abortCancelled).toBe(true);
+  });
+
+  it("throws retryable STREAM_ERROR on OpenAI Responses SSE response.failed events", async () => {
+    routeHandler = (_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(
+        `event: response.failed\ndata: ${JSON.stringify({
+          type: "response.failed",
+          response: {
+            id: "resp_fail_1",
+            status: "failed",
+            error: {
+              code: "server_error",
+              message: "Upstream responses worker crashed",
+            },
+          },
+        })}\n\n`,
+      );
+      res.end();
+    };
+
+    const respProfile = makeProfile({
+      protocol: "responses",
+      baseUrl: `${baseUrl}/v1`,
+      modelId: "gpt-5-codex",
+    });
+
+    await expect(
+      invokeModel(respProfile, "sk-resp-test", {
+        stream: true,
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    ).rejects.toMatchObject({
+      name: "ProtocolError",
+      code: "STREAM_ERROR",
+      retryable: true,
+      message: expect.stringContaining("Upstream responses worker crashed"),
+    });
+
+    // Also handle top-level parsed.error.message on response.failed
+    routeHandler = (_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(
+        `event: response.failed\ndata: ${JSON.stringify({
+          type: "response.failed",
+          error: { message: "Top-level failed payload" },
+        })}\n\n`,
+      );
+      res.end();
+    };
+
+    await expect(
+      invokeModel(respProfile, "sk-resp-test", {
+        stream: true,
+        messages: [{ role: "user", content: "hello again" }],
+      }),
+    ).rejects.toMatchObject({
+      name: "ProtocolError",
+      code: "STREAM_ERROR",
+      retryable: true,
+      message: expect.stringContaining("Top-level failed payload"),
+    });
+  });
+
+  it("enforces image magic-byte validation, rejects SVG, and blocks workspace path escapes", async () => {
+    expect(inferImageMimeType("vector.svg")).not.toBe("image/svg+xml");
+
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-mg-img-"));
+    const workspaceDir = path.join(rootDir, "workspace");
+    const outsideDir = path.join(rootDir, "outside");
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+
+    try {
+      const validPngBytes = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+      ]);
+      const validJpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+      const validGifBytes = Buffer.from("GIF89a\x01\x00\x01\x00", "binary");
+      const validWebpBytes = Buffer.concat([
+        Buffer.from("RIFF", "ascii"),
+        Buffer.from([0x24, 0x00, 0x00, 0x00]),
+        Buffer.from("WEBP", "ascii"),
+        Buffer.from("VP8 ", "ascii"),
+      ]);
+      const validBmpBytes = Buffer.from([
+        0x42, 0x4d, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00,
+        0x00, 0x00,
+      ]);
+
+      await fs.writeFile(path.join(workspaceDir, "ok.png"), validPngBytes);
+      await fs.writeFile(path.join(workspaceDir, "ok.jpg"), validJpegBytes);
+      await fs.writeFile(path.join(workspaceDir, "ok.gif"), validGifBytes);
+      await fs.writeFile(path.join(workspaceDir, "ok.webp"), validWebpBytes);
+      await fs.writeFile(path.join(workspaceDir, "ok.bmp"), validBmpBytes);
+      await fs.writeFile(
+        path.join(workspaceDir, "fake.png"),
+        "SECRET_API_KEY=not-an-image",
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(workspaceDir, "icon.svg"),
+        "<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+        "utf8",
+      );
+      await fs.writeFile(path.join(outsideDir, "secret.png"), validPngBytes);
+
+      const resolved = await resolveImageAttachments(
+        ["ok.png", "ok.jpg", "ok.gif", "ok.webp", "ok.bmp"],
+        workspaceDir,
+      );
+      expect(resolved.map((r) => r.mimeType)).toEqual([
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/bmp",
+      ]);
+
+      // Non-image text disguised as .png must be rejected
+      await expect(
+        resolveImageAttachments(["fake.png"], workspaceDir),
+      ).rejects.toThrow(/magic bytes|Unsupported or invalid image/i);
+
+      // SVG files must be rejected
+      await expect(
+        resolveImageAttachments(["icon.svg"], workspaceDir),
+      ).rejects.toThrow(/magic bytes|Unsupported or invalid image/i);
+
+      // Relative path escape outside cwd must be rejected
+      await expect(
+        resolveImageAttachments(["../outside/secret.png"], workspaceDir),
+      ).rejects.toThrow(/outside the allowed workspace/i);
+
+      // Absolute path outside cwd must be rejected
+      await expect(
+        resolveImageAttachments(
+          [path.join(outsideDir, "secret.png")],
+          workspaceDir,
+        ),
+      ).rejects.toThrow(/outside the allowed workspace/i);
+    } finally {
+      await fs.rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-negotiates OpenAI HTTP 400 quirks, caches them per baseUrl|modelId, widens max_completion_tokens, and handles missing tc.index", async () => {
+    clearOpenAiQuirksCache();
+
+    // 1. Auto-negotiate unsupported temperature, max_tokens -> max_completion_tokens, reasoning_effort, reasoning_content
+    let callCount = 0;
+    routeHandler = (req, res) => {
+      callCount++;
+      const body = req.body as Record<string, unknown>;
+      const msgs = (body.messages as Array<Record<string, unknown>>) ?? [];
+      const hasReasoningContent = msgs.some((m) => "reasoning_content" in m);
+      if ("temperature" in body || "max_tokens" in body || "reasoning_effort" in body || hasReasoningContent) {
+        sendJson(res, 400, {
+          error: {
+            message:
+              "Unsupported parameters: temperature, reasoning_effort, reasoning_content. Use max_completion_tokens instead of max_tokens.",
+          },
+        });
+        return;
+      }
+      sendJson(res, 200, {
+        id: `chatcmpl-quirk-${callCount}`,
+        choices: [{ finish_reason: "stop", message: { content: "negotiated-ok" } }],
+      });
+    };
+
+    const quirkProfile = makeProfile({
+      protocol: "openai",
+      baseUrl: `${baseUrl}/relay/v1`,
+      modelId: "custom-strict-model",
+      temperature: 0.3,
+      maxTokens: 1024,
+      reasoningEffort: "medium",
+    });
+
+    const first = await invokeModel(quirkProfile, "sk-test", {
+      stream: false,
+      messages: [
+        { role: "user", content: "run" },
+        {
+          role: "assistant",
+          content: "",
+          reasoning: "prior thinking",
+          toolCalls: [{ id: "tc_1", name: "list_dir", arguments: {} }],
+        },
+        { role: "tool", toolCallId: "tc_1", content: "ok" },
+      ],
+    });
+    expect(first.text).toBe("negotiated-ok");
+    expect(callCount).toBe(2); // 1st failed 400, 2nd succeeded with negotiated payload
+    expect(requests[1].body.temperature).toBeUndefined();
+    expect(requests[1].body.max_tokens).toBeUndefined();
+    expect(requests[1].body.max_completion_tokens).toBe(1024);
+    expect(requests[1].body.reasoning_effort).toBeUndefined();
+    expect(
+      (requests[1].body.messages as Array<Record<string, unknown>>)[1].reasoning_content,
+    ).toBeUndefined();
+
+    // Second call uses cached quirks immediately (zero 400 round-trips)
+    const second = await invokeModel(quirkProfile, "sk-test", {
+      stream: false,
+      messages: [{ role: "user", content: "second" }],
+    });
+    expect(second.text).toBe("negotiated-ok");
+    expect(callCount).toBe(3);
+
+    // 2. Widened shouldUseMaxCompletionTokens applies on proxies/relays for openai/o3-mini
+    requests = [];
+    routeHandler = (_req, res) => {
+      sendJson(res, 200, {
+        id: "chatcmpl-o3",
+        choices: [{ finish_reason: "stop", message: { content: "o3-ok" } }],
+      });
+    };
+    const proxyO3 = makeProfile({
+      protocol: "openai",
+      baseUrl: `${baseUrl}/openrouter/v1`,
+      modelId: "openai/o3-mini",
+      maxTokens: 2048,
+    });
+    await invokeModel(proxyO3, "sk-test", {
+      stream: false,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(requests[0].body.max_completion_tokens).toBe(2048);
+    expect(requests[0].body.max_tokens).toBeUndefined();
+
+    // 3. Streamed tool call deltas missing tc.index reuse last active tool index
+    routeHandler = (_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  { id: "call_noindex_1", type: "function", function: { name: "read_file", arguments: '{"pa' } },
+                ],
+              },
+            },
+          ],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              finish_reason: "tool_calls",
+              delta: {
+                tool_calls: [
+                  { function: { arguments: 'th":"README.md"}' } },
+                ],
+              },
+            },
+          ],
+        })}\n\n`,
+      );
+      res.write("data: [DONE]\n\n");
+      res.end();
+    };
+
+    const streamedNoIndex = await invokeModel(
+      makeProfile({ protocol: "openai", baseUrl: `${baseUrl}/v1`, modelId: "deepseek-chat" }),
+      "sk-test",
+      { stream: true, messages: [{ role: "user", content: "read readme" }] },
+    );
+    expect(streamedNoIndex.toolCalls).toEqual([
+      {
+        id: "call_noindex_1",
+        name: "read_file",
+        arguments: { path: "README.md" },
+        rawArguments: '{"path":"README.md"}',
+      },
+    ]);
+  });
+
+  it("omits temperature on Responses reasoning, includes summary:auto, and handles response.output_item.done SSE", async () => {
+    routeHandler = (_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(
+        `event: response.output_item.done\ndata: ${JSON.stringify({
+          type: "response.output_item.done",
+          output_index: 0,
+          item: {
+            type: "reasoning",
+            summary: [{ type: "summary_text", text: "Analyzed request." }],
+          },
+        })}\n\n`,
+      );
+      res.write(
+        `event: response.output_item.done\ndata: ${JSON.stringify({
+          type: "response.output_item.done",
+          output_index: 1,
+          item: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Calling tool now." }],
+          },
+        })}\n\n`,
+      );
+      res.write(
+        `event: response.output_item.done\ndata: ${JSON.stringify({
+          type: "response.output_item.done",
+          output_index: 2,
+          item: {
+            type: "function_call",
+            id: "fc_done_1",
+            call_id: "call_done_1",
+            name: "read_file",
+            arguments: '{"path":"src/index.ts"}',
+          },
+        })}\n\n`,
+      );
+      res.end();
+    };
+
+    const profile = makeProfile({
+      protocol: "responses",
+      baseUrl: `${baseUrl}/v1`,
+      modelId: "o3-mini",
+      temperature: 0.5,
+      reasoningEffort: "medium",
+    });
+
+    const res = await invokeModel(profile, "sk-resp", {
+      stream: true,
+      messages: [{ role: "user", content: "check index" }],
+    });
+
+    expect(requests[0].body.temperature).toBeUndefined();
+    expect(requests[0].body.reasoning).toEqual({ effort: "medium", summary: "auto" });
+    expect(res.text).toBe("Calling tool now.");
+    expect(res.reasoning).toBe("Analyzed request.");
+    expect(res.finishReason).toBe("tool_calls");
+    expect(res.toolCalls).toEqual([
+      {
+        id: "call_done_1",
+        name: "read_file",
+        arguments: { path: "src/index.ts" },
+        rawArguments: '{"path":"src/index.ts"}',
+      },
+    ]);
+  });
+
+  it("inlines local $ref/$defs in sanitizeGeminiSchema, defaults Gemini to streaming, and avoids thinkingBudget:0 on gemini-2.5-pro", async () => {
+    const schemaWithRefs: Record<string, unknown> = {
+      type: "object",
+      $defs: {
+        Filter: {
+          type: "object",
+          properties: {
+            field: { type: "string" },
+            node: { $ref: "#/$defs/Filter" },
+          },
+          required: ["field"],
+        },
+      },
+      properties: {
+        filter: { $ref: "#/$defs/Filter", description: "Root filter" },
+      },
+      required: ["filter"],
+    };
+    const snapshot = JSON.stringify(schemaWithRefs);
+    const sanitized = sanitizeGeminiSchema(schemaWithRefs);
+    expect(JSON.stringify(schemaWithRefs)).toBe(snapshot);
+    expect(sanitized.$defs).toBeUndefined();
+    const filterSchema = (sanitized.properties as Record<string, Record<string, unknown>>).filter;
+    expect(filterSchema.type).toBe("object");
+    expect(filterSchema.description).toBe("Root filter");
+    expect(filterSchema.required).toEqual(["field"]);
+    expect((filterSchema.properties as Record<string, Record<string, unknown>>).field).toEqual({
+      type: "string",
+    });
+
+    // Default Gemini request streams via :streamGenerateContent?alt=sse and omits thinkingBudget:0 on gemini-2.5-pro
+    routeHandler = (_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(
+        `data: ${JSON.stringify({
+          candidates: [{ finishReason: "STOP", content: { parts: [{ text: "streamed-gem" }] } }],
+        })}\n\n`,
+      );
+      res.end();
+    };
+
+    const gemPro = makeProfile({
+      protocol: "gemini",
+      baseUrl,
+      modelId: "gemini-2.5-pro",
+      reasoningEffort: "none",
+    });
+    const gemRes = await invokeModel(gemPro, "AIzaKey", {
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(requests[0].url).toBe(
+      "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+    );
+    expect(
+      (requests[0].body.generationConfig as Record<string, unknown> | undefined)?.thinkingConfig,
+    ).toBeUndefined();
+    expect(gemRes.text).toBe("streamed-gem");
+    expect(gemRes.streamed).toBe(true);
+  });
+
+  it("paginates Anthropic & Gemini catalogs, parses capabilities/pricing metadata, and omits temperature on reasoning tool probes", async () => {
+    routeHandler = (req, res) => {
+      if (req.headers["anthropic-version"] && req.url === "/v1/models") {
+        sendJson(res, 200, {
+          data: [{ id: "claude-opus-4-6", display_name: "Claude Opus 4.6" }],
+          has_more: true,
+          last_id: "claude-opus-4-6",
+        });
+        return;
+      }
+      if (req.headers["anthropic-version"] && req.url === "/v1/models?after_id=claude-opus-4-6") {
+        sendJson(res, 200, {
+          data: [{ id: "claude-sonnet-4-6", display_name: "Claude Sonnet 4.6" }],
+          has_more: false,
+        });
+        return;
+      }
+      if (req.url === "/v1beta/models?pageSize=200") {
+        sendJson(res, 200, {
+          models: [
+            {
+              name: "models/gemini-custom-nothink",
+              displayName: "NoThink",
+              supportedGenerationMethods: ["generateContent"],
+              thinking: false,
+              inputTokenLimit: 1_048_576,
+              outputTokenLimit: 8192,
+            },
+          ],
+          nextPageToken: "page_2_tok",
+        });
+        return;
+      }
+      if (req.url === "/v1beta/models?pageSize=200&pageToken=page_2_tok") {
+        sendJson(res, 200, {
+          models: [
+            {
+              name: "models/gemini-2.5-pro",
+              displayName: "Gemini 2.5 Pro",
+              supportedGenerationMethods: ["generateContent"],
+              inputTokenLimit: 2_000_000,
+              outputTokenLimit: 65536,
+            },
+          ],
+        });
+        return;
+      }
+      if (req.url === "/openrouter/v1/models") {
+        sendJson(res, 200, {
+          data: [
+            {
+              id: "anthropic/claude-sonnet-4.5",
+              name: "Claude Sonnet 4.5",
+              context_length: 200_000,
+              top_provider: { max_completion_tokens: 16_384 },
+              pricing: {
+                prompt: "0.000003",
+                completion: "0.000015",
+                input_cache_read: "0.0000003",
+                input_cache_write: "0.00000375",
+              },
+              supported_parameters: ["tools", "reasoning", "temperature"],
+              architecture: { input_modalities: ["text", "image"] },
+            },
+          ],
+        });
+        return;
+      }
+      if (req.url === "/v1/chat/completions") {
+        sendJson(res, 200, {
+          choices: [
+            {
+              finish_reason: "tool_calls",
+              message: {
+                content: null,
+                tool_calls: [
+                  {
+                    id: "call_r1",
+                    type: "function",
+                    function: { name: "echo_ping", arguments: '{"token":"agy-mg-tool-ok"}' },
+                  },
+                ],
+              },
+            },
+          ],
+        });
+        return;
+      }
+      sendJson(res, 404, { error: "unexpected" });
+    };
+
+    const anthCatalog = await fetchRemoteModels({
+      protocol: "anthropic",
+      baseUrl,
+      apiKey: "sk-ant-key",
+    });
+    expect(anthCatalog.ok).toBe(true);
+    expect(anthCatalog.models.map((m) => m.id)).toEqual([
+      "claude-opus-4-6",
+      "claude-sonnet-4-6",
+    ]);
+
+    const gemCatalog = await fetchRemoteModels({
+      protocol: "gemini",
+      baseUrl,
+      apiKey: "AIzaKey",
+    });
+    expect(gemCatalog.ok).toBe(true);
+    expect(gemCatalog.models).toEqual([
+      {
+        id: "gemini-2.5-pro",
+        displayName: "Gemini 2.5 Pro",
+        supportedThinkingLevels: ["low", "medium", "high"],
+        contextWindow: 2_000_000,
+        maxOutputTokens: 65536,
+      },
+      {
+        id: "gemini-custom-nothink",
+        displayName: "NoThink",
+        supportedThinkingLevels: [],
+        contextWindow: 1_048_576,
+        maxOutputTokens: 8192,
+      },
+    ]);
+
+    const orCatalog = await fetchRemoteModels({
+      protocol: "openai",
+      baseUrl: `${baseUrl}/openrouter/v1`,
+      apiKey: "sk-or-key",
+    });
+    expect(orCatalog.ok).toBe(true);
+    expect(orCatalog.models[0]).toMatchObject({
+      id: "anthropic/claude-sonnet-4.5",
+      contextWindow: 200_000,
+      maxOutputTokens: 16_384,
+      supportsTools: true,
+      supportsVision: true,
+      pricing: {
+        inputPer1M: 3,
+        outputPer1M: 15,
+        cachedInputPer1M: 0.3,
+        cacheWritePer1M: 3.75,
+      },
+    });
+
+    // Reasoning model tool probe omits temperature: 0
+    requests = [];
+    const probe = await testModelToolCalling(
+      makeProfile({ protocol: "openai", baseUrl, modelId: "o3-mini" }),
+      "sk-test",
+    );
+    expect(probe.ok).toBe(true);
+    expect(probe.supported).toBe(true);
+    expect(requests[0].body.temperature).toBeUndefined();
   });
 });

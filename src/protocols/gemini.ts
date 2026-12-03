@@ -90,21 +90,53 @@ interface GeminiGenerateContentResponse {
 }
 
 /**
- * Recursively clones and strips JSON Schema keywords unsupported by the Gemini REST API
- * without mutating the input schema object.
+ * Recursively clones, inlines local `#/$defs/...` and `#/definitions/...` `$ref` targets,
+ * and strips JSON Schema keywords unsupported by the Gemini REST API without mutating input.
  */
 export function sanitizeGeminiSchema(
   schema: Record<string, unknown>,
 ): Record<string, unknown> {
-  const cloneValue = (value: unknown): unknown => {
+  const resolveLocalRef = (ref: string): unknown => {
+    if (!ref.startsWith("#/")) return undefined;
+    const segments = ref
+      .slice(2)
+      .split("/")
+      .map((seg) => seg.replace(/~1/g, "/").replace(/~0/g, "~"));
+    let current: unknown = schema;
+    for (const seg of segments) {
+      if (!current || typeof current !== "object" || Array.isArray(current)) {
+        return undefined;
+      }
+      current = (current as Record<string, unknown>)[seg];
+    }
+    return current;
+  };
+
+  const cloneValue = (value: unknown, activeRefs: Set<string>): unknown => {
     if (Array.isArray(value)) {
-      return value.map((item) => cloneValue(item));
+      return value.map((item) => cloneValue(item, activeRefs));
     }
     if (!value || typeof value !== "object") {
       return value;
     }
 
     const input = value as Record<string, unknown>;
+    if (typeof input.$ref === "string" && input.$ref.startsWith("#/")) {
+      const refKey = input.$ref;
+      if (!activeRefs.has(refKey)) {
+        const target = resolveLocalRef(refKey);
+        if (target && typeof target === "object" && !Array.isArray(target)) {
+          const nextRefs = new Set(activeRefs);
+          nextRefs.add(refKey);
+          const { $ref: _ignored, ...siblings } = input;
+          return cloneValue(
+            { ...(target as Record<string, unknown>), ...siblings },
+            nextRefs,
+          );
+        }
+      }
+    }
+
     const out: Record<string, unknown> = {};
 
     for (const [key, rawVal] of Object.entries(input)) {
@@ -131,13 +163,13 @@ export function sanitizeGeminiSchema(
         for (const [propName, propSchema] of Object.entries(
           rawVal as Record<string, unknown>,
         )) {
-          propsOut[propName] = cloneValue(propSchema);
+          propsOut[propName] = cloneValue(propSchema, activeRefs);
         }
         out.properties = propsOut;
         continue;
       }
 
-      out[key] = cloneValue(rawVal);
+      out[key] = cloneValue(rawVal, activeRefs);
     }
 
     if (
@@ -159,7 +191,7 @@ export function sanitizeGeminiSchema(
     return out;
   };
 
-  return cloneValue(schema) as Record<string, unknown>;
+  return cloneValue(schema, new Set()) as Record<string, unknown>;
 }
 
 function formatToolResponseObject(
@@ -261,6 +293,7 @@ function buildSystemAndContents(
         for (const tc of msg.toolCalls) {
           parts.push({
             functionCall: {
+              ...(tc.id ? { id: tc.id } : {}),
               name: tc.name,
               args: tc.arguments ?? {},
             },
@@ -283,6 +316,7 @@ function buildSystemAndContents(
       pushParts("user", [
         {
           functionResponse: {
+            ...(msg.toolCallId ? { id: msg.toolCallId } : {}),
             name: fnName,
             response: formatToolResponseObject(msg.content, msg.isError),
           },
@@ -372,7 +406,10 @@ export async function invokeGemini(
   request: UnifiedRequest,
   signal?: AbortSignal,
 ): Promise<UnifiedResponse> {
-  const wantStream = request.stream === true;
+  const hasNonStreamCustomPath = Boolean(
+    profile.endpointPath && !profile.endpointPath.includes("streamGenerateContent"),
+  );
+  const wantStream = request.stream !== false && !hasNonStreamCustomPath;
   const url = resolveGeminiEndpoint(profile, wantStream);
 
   const systemPrompt =
@@ -437,10 +474,18 @@ export async function invokeGemini(
   )?.trim().toLowerCase();
   if (reasoningEffort) {
     const budget = GEMINI_THINKING_BUDGET_MAP[reasoningEffort] ?? 4096;
-    generationConfig.thinkingConfig =
-      budget === 0
-        ? { thinkingBudget: 0 }
-        : { thinkingBudget: budget, includeThoughts: true };
+    const isGemini25Pro = /gemini-2\.5-pro/i.test(profile.modelId);
+    if (budget === 0) {
+      // Gemini 2.5 Pro rejects thinkingBudget: 0 with HTTP 400; omit thinkingConfig instead.
+      if (!isGemini25Pro) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
+    } else {
+      generationConfig.thinkingConfig = {
+        thinkingBudget: budget,
+        includeThoughts: true,
+      };
+    }
   }
 
   if (Object.keys(generationConfig).length > 0) {

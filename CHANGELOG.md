@@ -2,6 +2,26 @@
 
 All notable changes to `agy-mg` are documented in this file.
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- **Environment Diagnostics (`agy-mg doctor`)**: Self-check across Node version, config permissions, plugin manifest/MCP config, Magpie gateway, and CLI bridges, also exposed via `app_run_doctor` and a one-click Doctor card in the UI panel.
+- **Usage, Cache & Cost Telemetry (`agy-mg usage`)**: Aggregates token usage, prompt cache hit ratios, estimated USD spend (`ModelProfile.pricing`), and per-model/per-role breakdowns via CLI (`--days N`), `app_get_usage_stats`, and the console UI.
+- **Run Guardrails & Live Cancellation**: Added `maxCostUsd`, `maxTotalTokens`, `maxDurationMs` budgets, 3x/5x stuck-loop detection, `ActiveRunRegistry` with `app_list_active_runs` / `app_cancel_run`, MCP `notifications/progress` streaming during `parallel`, and mid-turn abort recovery with synthetic `tool_result` pairing.
+- **Batch File Reading (`read_files`)**: Lets worker agents read multiple files/line ranges in a single tool turn.
+- **Adaptive Parallel Summaries & UI Polish**: Scale-aware parallel text summaries, non-blocking toast notifications (`#toast-root`), `syncDraftFromDom()` draft preservation across live polling, `loadRunDetail` race guard, MCP tool annotations (`readOnlyHint`/`idempotentHint`/`openWorldHint`), and improved keyboard/ARIA accessibility.
+
+### Changed
+- **Hardened Worker Sandbox & CLI Bridge**: Scrubbed sensitive env vars from `run_command`, enforced fail-closed symlink boundaries and `writablePaths` locking (including CLI bridge policy gating), switched Windows CLI bridges to safe `stdin` delivery with `.cmd` shim unwrapping, and restricted multimodal image reads to workspace/allowlisted paths with magic-byte validation (dropping `.svg`).
+- **Smarter Context Compaction & Session Storage**: Switched to sticky 75% → 45% context-window watermark compaction (including oversized `write_file`/`edit_file` payloads), added `sessions/index.json` (`150` cap matching `runs/`), Windows rename-retry durability, and removed hollow image stubs from resumed sessions.
+- **Protocol Resilience & Auto-Negotiation**: Added OpenAI HTTP 400 capability auto-negotiation quirks cache, default Gemini SSE streaming with `functionCall.id` and `$ref` schema inlining, paginated Anthropic/Gemini model catalog fetches, HTTP retry for `408`/`500`/`529` with jitter and fixed `Retry-After`, 4 MiB SSE line cap, Anthropic default prompt caching with `cacheCreationInputTokens` accounting, and `response.failed` -> `STREAM_ERROR` mapping.
+- **Safer Plugin Install & Config Concurrency**: Added staged install with rollback and Windows locked-directory (`EPERM`) in-place sync fallback, `uninstall-plugin` manifest verification, serialized `config.json` writes with atomic rename, 30s TTL Magpie cache, and `efforts` passthrough.
+
+### Fixed
+- Fixed CLI parser missing-value/enum validation and added `target`, `writable-path`, and `image` to `VALUE_FLAGS`.
+- Fixed `pre-invocation.mjs` hook false positives inside fenced/inline code blocks and tightened Chinese/English intent matching, `*` selector support, and removal of the stray 13th `lead` role.
+- Fixed colon-containing model alias parsing in config/selector resolution and Gemini `rawMeta` fallback handling.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

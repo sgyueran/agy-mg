@@ -3,8 +3,19 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { AgyMgConfig, ModelProfile } from "../src/types.js";
-import { compactMessagesForContext } from "../src/worker/agent-loop.js";
+import { getPreset } from "../src/config/presets.js";
+import type { AgyMgConfig, ModelProfile, UnifiedMessage, WorkerRunResult, WorkerSession } from "../src/types.js";
+import { cancelActiveRun, listActiveRuns } from "../src/worker/active-runs.js";
+import {
+  compactMessagesForContext,
+  estimateMessageChars,
+  isRetryableFallbackError,
+} from "../src/worker/agent-loop.js";
+import {
+  resolveCliCommandAndArgs,
+  resolveNodeScriptFromCmdShim,
+  runCliBridgeWorker,
+} from "../src/worker/cli-bridge.js";
 import {
   askModel,
   dispatchParallelWorkers,
@@ -14,13 +25,23 @@ import {
 import {
   getRun,
   listRuns,
+  listSessions,
   loadSession,
   pruneOldJsonFiles,
+  saveRun,
+  saveSession,
+  trimOversizedImagesForDisk,
 } from "../src/worker/session-store.js";
 import {
+  buildSanitizedShellEnv,
   checkDestructiveCommand,
   createWorkerToolRuntime,
+  isWritePathAllowed,
 } from "../src/worker/tools.js";
+import {
+  aggregateUsageStats,
+  estimateTokenCostUsd,
+} from "../src/worker/usage-stats.js";
 
 interface MockRequestRecord {
   url: string;
@@ -188,7 +209,13 @@ describe("Worker Execution Engine", () => {
 
     const readOnlyRuntime = createWorkerToolRuntime(workspace, "read-only");
     const roToolNames = readOnlyRuntime.getToolDefs().map((t) => t.name);
-    expect(roToolNames).toEqual(["read_file", "list_dir", "search_files", "glob_files"]);
+    expect(roToolNames).toEqual([
+      "read_file",
+      "read_files",
+      "list_dir",
+      "search_files",
+      "glob_files",
+    ]);
 
     // Blocked mutating tools under read-only
     const wRes = await readOnlyRuntime.execute("write_file", {
@@ -1168,5 +1195,1235 @@ describe("Worker Execution Engine", () => {
 
     expect(receivedImages).toBe(1);
     expect(res.text).toBe("PNG header image");
+  });
+
+  it("scrubs sensitive host env vars in run_command, blocks run_command under writablePaths, and fixes isWritePathAllowed globs/case", async () => {
+    const { workspace } = await makeCaseDirs("tools-hardening");
+
+    // Unit check on buildSanitizedShellEnv
+    const scrubbed = buildSanitizedShellEnv({
+      PATH: "/usr/bin",
+      HOME: "/home/dev",
+      NODE_ENV: "test",
+      OPENAI_API_KEY: "sk-secret",
+      GITHUB_TOKEN: "ghp_secret",
+      AWS_SECRET_ACCESS_KEY: "aws-secret",
+      AUTH_HEADER: "Bearer xyz",
+      DB_PASSWORD: "pw",
+      SESSION_COOKIE: "sid=123",
+      GOOGLE_APPLICATION_CREDENTIALS: "/creds.json",
+    });
+    expect(scrubbed.PATH).toBe("/usr/bin");
+    expect(scrubbed.HOME).toBe("/home/dev");
+    expect(scrubbed.NODE_ENV).toBe("test");
+    expect(scrubbed.OPENAI_API_KEY).toBeUndefined();
+    expect(scrubbed.GITHUB_TOKEN).toBeUndefined();
+    expect(scrubbed.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+    expect(scrubbed.AUTH_HEADER).toBeUndefined();
+    expect(scrubbed.DB_PASSWORD).toBeUndefined();
+    expect(scrubbed.SESSION_COOKIE).toBeUndefined();
+    expect(scrubbed.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined();
+
+    // Live run_command env scrubbing check
+    const prevSecret = process.env.AGY_MG_TEST_API_KEY;
+    const prevSafe = process.env.AGY_MG_TEST_SAFE_FLAG;
+    process.env.AGY_MG_TEST_API_KEY = "sk-must-not-leak-to-shell";
+    process.env.AGY_MG_TEST_SAFE_FLAG = "safe-value-visible";
+    try {
+      const wsRuntime = createWorkerToolRuntime(workspace, "workspace-write");
+      const cmdRes = await wsRuntime.execute("run_command", {
+        command: `node -e "console.log(JSON.stringify({ secret: process.env.AGY_MG_TEST_API_KEY || null, safe: process.env.AGY_MG_TEST_SAFE_FLAG || null }))"`,
+      });
+      expect(cmdRes.isError).toBe(false);
+      expect(cmdRes.output).toContain('"secret":null');
+      expect(cmdRes.output).toContain('"safe":"safe-value-visible"');
+      expect(cmdRes.output).not.toContain("sk-must-not-leak-to-shell");
+    } finally {
+      if (prevSecret === undefined) delete process.env.AGY_MG_TEST_API_KEY;
+      else process.env.AGY_MG_TEST_API_KEY = prevSecret;
+      if (prevSafe === undefined) delete process.env.AGY_MG_TEST_SAFE_FLAG;
+      else process.env.AGY_MG_TEST_SAFE_FLAG = prevSafe;
+    }
+
+    // writablePaths disables run_command under workspace-write
+    const isolatedRuntime = createWorkerToolRuntime(workspace, "workspace-write", {
+      writablePaths: ["src/allowed"],
+    });
+    expect(isolatedRuntime.getToolDefs().some((t) => t.name === "run_command")).toBe(false);
+    const blockedCmd = await isolatedRuntime.execute("run_command", {
+      command: "echo bypass",
+    });
+    expect(blockedCmd.isError).toBe(true);
+    expect(blockedCmd.output).toMatch(/run_command is disabled.*writablePaths/i);
+
+    // full policy still permits run_command even if writablePaths is passed
+    const fullRuntime = createWorkerToolRuntime(workspace, "full", {
+      writablePaths: ["src/allowed"],
+    });
+    expect(fullRuntime.getToolDefs().some((t) => t.name === "run_command")).toBe(true);
+
+    // Character-class [...] globs and Windows case-insensitivity in isWritePathAllowed
+    expect(isWritePathAllowed("src/file1.ts", ["src/file[12].ts"])).toBe(true);
+    expect(isWritePathAllowed("src/file2.ts", ["src/file[12].ts"])).toBe(true);
+    expect(isWritePathAllowed("src/file3.ts", ["src/file[12].ts"])).toBe(false);
+    expect(isWritePathAllowed("src/a.ts", ["src/{a,b}.ts"])).toBe(true);
+    expect(isWritePathAllowed("src/c.ts", ["src/{a,b}.ts"])).toBe(false);
+    if (process.platform === "win32") {
+      expect(isWritePathAllowed("src/Allowed/File.ts", ["SRC/allowed"])).toBe(true);
+    }
+  });
+
+  it("supports read_files batch reader with concurrency, max_lines_per_file, and 8-file cap", async () => {
+    const { workspace } = await makeCaseDirs("read-files-batch");
+    for (let i = 1; i <= 10; i++) {
+      await fs.writeFile(
+        path.join(workspace, `f${i}.txt`),
+        `line1-f${i}\nline2-f${i}\nline3-f${i}\nline4-f${i}\n`,
+        "utf8",
+      );
+    }
+
+    const rt = createWorkerToolRuntime(workspace, "read-only");
+    const batchRes = await rt.execute("read_files", {
+      paths: ["f1.txt", "f2.txt", "missing.txt"],
+      max_lines_per_file: 2,
+    });
+    expect(batchRes.isError).toBe(false);
+    expect(batchRes.output).toContain("File: f1.txt");
+    expect(batchRes.output).toContain("1: line1-f1");
+    expect(batchRes.output).toContain("2: line2-f1");
+    expect(batchRes.output).not.toContain("3: line3-f1");
+    expect(batchRes.output).toContain("File: f2.txt");
+    expect(batchRes.output).toContain("1: line1-f2");
+    expect(batchRes.output).toContain("File: missing.txt");
+    expect(batchRes.output).toMatch(/Error:/);
+
+    // Caps at 8 files cleanly
+    const tenPaths = Array.from({ length: 10 }, (_, idx) => `f${idx + 1}.txt`);
+    const cappedRes = await rt.execute("read_files", { paths: tenPaths });
+    expect(cappedRes.isError).toBe(false);
+    expect(cappedRes.output).toContain("truncated from 10 to 8");
+    expect(cappedRes.output).toContain("File: f8.txt");
+    expect(cappedRes.output).not.toContain("File: f9.txt");
+
+    // All-error batch returns isError: true
+    const errOnlyRes = await rt.execute("read_files", {
+      paths: ["../outside-secret.txt"],
+    });
+    expect(errOnlyRes.isError).toBe(true);
+    expect(errOnlyRes.output).toMatch(/Access denied|escapes workspace/i);
+  });
+
+  it("tracks active runs in ActiveRunRegistry and supports live cancelActiveRun", async () => {
+    const { workspace, dataDir } = await makeCaseDirs("active-run-cancel");
+    const profile: ModelProfile = {
+      name: "slow-worker",
+      protocol: "openai",
+      engine: "agent",
+      baseUrl: "http://127.0.0.1:1/v1",
+      modelId: "slow-model",
+    };
+    const config: AgyMgConfig = {
+      version: 1,
+      models: { "slow-worker": profile },
+    };
+
+    let sawActiveRunId: string | undefined;
+    let modelStartedResolve: (() => void) | undefined;
+    const modelStarted = new Promise<void>((resolve) => {
+      modelStartedResolve = resolve;
+    });
+
+    const runPromise = dispatchWorker(
+      config,
+      dataDir,
+      {
+        model: "slow-worker",
+        label: "live-cancel-job",
+        task: "Long task to be cancelled",
+        cwd: workspace,
+        maxSteps: 5,
+      },
+      {
+        invokeModel: (_p, _k, _req, signal) =>
+          new Promise((_resolve, reject) => {
+            modelStartedResolve?.();
+            const onAbort = () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            };
+            if (signal?.aborted) {
+              onAbort();
+              return;
+            }
+            signal?.addEventListener("abort", onAbort, { once: true });
+          }),
+      },
+    );
+
+    await modelStarted;
+    const active = listActiveRuns().find((r) => r.label === "live-cancel-job");
+    expect(active).toBeDefined();
+    expect(active?.model).toBe("slow-worker");
+    expect(active?.currentStep).toBe(1);
+    expect(active?.maxSteps).toBe(5);
+    sawActiveRunId = active?.runId;
+
+    expect(cancelActiveRun(sawActiveRunId!)).toBe(true);
+    expect(cancelActiveRun("nonexistent-run-id")).toBe(false);
+
+    const result = await runPromise;
+    expect(result.status).toBe("aborted");
+    expect(result.runId).toBe(sawActiveRunId);
+    // Registry must always clean up in finally
+    expect(listActiveRuns().some((r) => r.runId === sawActiveRunId)).toBe(false);
+  });
+
+  it("propagates abort signal and progress in dispatchParallelWorkers and persists catch-block error runs", async () => {
+    const { workspace, dataDir } = await makeCaseDirs("parallel-abort-persist");
+    const profile: ModelProfile = {
+      name: "worker",
+      protocol: "openai",
+      engine: "agent",
+      baseUrl: "http://127.0.0.1:1/v1",
+      modelId: "mock-p",
+    };
+    const config: AgyMgConfig = {
+      version: 1,
+      models: { worker: profile },
+    };
+
+    const controller = new AbortController();
+    const launchedTasks: string[] = [];
+    const progressEvents: Array<{ completed: number; total: number; label: string }> = [];
+
+    const abortParallelRes = await dispatchParallelWorkers(
+      config,
+      dataDir,
+      [
+        { model: "worker", label: "t1", task: "First task", cwd: workspace },
+        { model: "worker", label: "t2", task: "Second queued task", cwd: workspace },
+        { model: "worker", label: "t3", task: "Third queued task", cwd: workspace },
+      ],
+      1,
+      {
+        invokeModel: async (_p, _k, req) => {
+          const userMsg = req.messages.find((m) => m.role === "user")?.content ?? "";
+          launchedTasks.push(userMsg);
+          // Abort while task 1 finishes so queued tasks 2 and 3 must never launch
+          controller.abort();
+          return {
+            text: "First task finished before abort",
+            toolCalls: [],
+            finishReason: "stop",
+          };
+        },
+      },
+      {
+        signal: controller.signal,
+        onProgress: (info) => {
+          progressEvents.push({
+            completed: info.completed,
+            total: info.total,
+            label: info.label,
+          });
+        },
+      },
+    );
+
+    expect(launchedTasks).toHaveLength(1);
+    expect(abortParallelRes.totalTasks).toBe(3);
+    expect(abortParallelRes.succeeded).toBe(1);
+    expect(abortParallelRes.failed).toBe(2);
+    expect(abortParallelRes.results[0].status).toBe("completed");
+    expect(abortParallelRes.results[1].status).toBe("aborted");
+    expect(abortParallelRes.results[2].status).toBe("aborted");
+    expect(progressEvents.length).toBeGreaterThanOrEqual(3);
+
+    // Synthesized catch-block error results are persisted via saveRun
+    const errRes = await dispatchParallelWorkers(
+      config,
+      dataDir,
+      [
+        {
+          model: "missing-model-alias",
+          label: "missing-model",
+          task: "Will throw in dispatchWorker",
+          cwd: workspace,
+        },
+      ],
+      1,
+    );
+    expect(errRes.failed).toBe(1);
+    expect(errRes.results[0].status).toBe("error");
+    const persistedErrRun = await getRun(dataDir, errRes.results[0].runId);
+    expect(persistedErrRun).toBeDefined();
+    expect(persistedErrRun?.status).toBe("error");
+    expect(persistedErrRun?.error).toMatch(/not found/i);
+  });
+
+  it("preserves session tool_result integrity on mid-turn abort, rejects malformed _raw tool calls, and handles wrap-up nudge & finishReason", async () => {
+    const { workspace, dataDir } = await makeCaseDirs("agent-integrity");
+    await fs.writeFile(path.join(workspace, "seed.txt"), "seed-content\n", "utf8");
+
+    const profile: ModelProfile = {
+      name: "worker",
+      protocol: "openai",
+      engine: "agent",
+      baseUrl: "http://127.0.0.1:1/v1",
+      modelId: "mock-integrity",
+      toolPolicy: "workspace-write",
+    };
+    const config: AgyMgConfig = {
+      version: 1,
+      models: { worker: profile },
+    };
+
+    // 1. Mid-turn abort during sequential tool execution must synthesize tool_results for unexecuted toolCalls
+    const abortCtrl = new AbortController();
+    const abortRun = await dispatchWorker(
+      config,
+      dataDir,
+      {
+        model: "worker",
+        task: "Write three files sequentially",
+        cwd: workspace,
+        signal: abortCtrl.signal,
+        onStep: (ev) => {
+          if (ev.kind === "tool_result" && ev.toolCallId === "seq_1") {
+            abortCtrl.abort();
+          }
+        },
+      },
+      {
+        invokeModel: async () => ({
+          text: "Writing three files.",
+          toolCalls: [
+            { id: "seq_1", name: "write_file", arguments: { path: "a.txt", content: "A" } },
+            { id: "seq_2", name: "write_file", arguments: { path: "b.txt", content: "B" } },
+            { id: "seq_3", name: "write_file", arguments: { path: "c.txt", content: "C" } },
+          ],
+          finishReason: "tool_calls",
+        }),
+      },
+    );
+
+    expect(abortRun.status).toBe("aborted");
+    expect(await fs.readFile(path.join(workspace, "a.txt"), "utf8")).toBe("A");
+    await expect(fs.access(path.join(workspace, "b.txt"))).rejects.toThrow();
+    await expect(fs.access(path.join(workspace, "c.txt"))).rejects.toThrow();
+
+    const savedSession = await loadSession(dataDir, abortRun.sessionId);
+    expect(savedSession).toBeDefined();
+    const assistantMsg = savedSession!.messages.find(
+      (m) => m.role === "assistant" && m.toolCalls && m.toolCalls.length === 3,
+    );
+    expect(assistantMsg).toBeDefined();
+    const toolResultMsgs = savedSession!.messages.filter((m) => m.role === "tool");
+    expect(toolResultMsgs.map((m) => m.toolCallId)).toEqual(["seq_1", "seq_2", "seq_3"]);
+    expect(toolResultMsgs[1]).toMatchObject({
+      toolCallId: "seq_2",
+      content: "Aborted before execution.",
+      isError: true,
+    });
+    expect(toolResultMsgs[2]).toMatchObject({
+      toolCallId: "seq_3",
+      content: "Aborted before execution.",
+      isError: true,
+    });
+
+    // 2. Malformed _raw tool call arguments are rejected without running the tool so the model can recover
+    let malformedTurn = 0;
+    let secondTurnToolResult = "";
+    const malformedRun = await dispatchWorker(
+      config,
+      dataDir,
+      {
+        model: "worker",
+        task: "Recover from truncated tool call JSON",
+        cwd: workspace,
+      },
+      {
+        invokeModel: async (_p, _k, req) => {
+          malformedTurn++;
+          if (malformedTurn === 1) {
+            return {
+              text: "Attempting write",
+              toolCalls: [
+                {
+                  id: "bad_json_1",
+                  name: "write_file",
+                  arguments: { _raw: '{"path": "should-not-exist.txt", "content": "unterminated' },
+                },
+              ],
+              finishReason: "tool_calls",
+            };
+          }
+          const lastTool = [...req.messages].reverse().find((m) => m.role === "tool");
+          secondTurnToolResult = lastTool?.content ?? "";
+          return {
+            text: "Recovered after malformed JSON error.",
+            toolCalls: [],
+            finishReason: "stop",
+          };
+        },
+      },
+    );
+
+    expect(malformedRun.status).toBe("completed");
+    expect(secondTurnToolResult).toMatch(/malformed\/truncated JSON arguments/i);
+    await expect(fs.access(path.join(workspace, "should-not-exist.txt"))).rejects.toThrow();
+
+    // 3. maxSteps wrap-up nudge at step === maxSteps - 2 (when maxSteps >= 5) + cacheCreationInputTokens accumulation
+    let nudgeTurn = 0;
+    let sawNoticeOnStep4 = false;
+    let sawNoticeBeforeStep4 = false;
+    const nudgeRun = await dispatchWorker(
+      config,
+      dataDir,
+      {
+        model: "worker",
+        task: "Inspect seed.txt across steps",
+        cwd: workspace,
+        maxSteps: 5,
+      },
+      {
+        invokeModel: async (_p, _k, req) => {
+          nudgeTurn++;
+          const lastTool = [...req.messages].reverse().find((m) => m.role === "tool");
+          const hasNotice = Boolean(
+            lastTool?.content.includes(
+              "[System notice: 2 steps remaining before maxSteps limit.",
+            ),
+          );
+          if (nudgeTurn < 4 && hasNotice) sawNoticeBeforeStep4 = true;
+          if (nudgeTurn === 4) {
+            sawNoticeOnStep4 = hasNotice;
+            return {
+              text: "Final structured report after wrap-up notice.",
+              toolCalls: [],
+              finishReason: "stop",
+              usage: {
+                inputTokens: 50,
+                outputTokens: 20,
+                totalTokens: 70,
+                cacheCreationInputTokens: 30,
+              },
+            };
+          }
+          return {
+            text: `Step ${nudgeTurn}`,
+            toolCalls: [
+              { id: `read_${nudgeTurn}`, name: "read_file", arguments: { path: "seed.txt" } },
+            ],
+            finishReason: "tool_calls",
+            usage: {
+              inputTokens: 40,
+              outputTokens: 10,
+              totalTokens: 50,
+              cacheCreationInputTokens: 15,
+            },
+          };
+        },
+      },
+    );
+
+    expect(nudgeRun.status).toBe("completed");
+    expect(sawNoticeBeforeStep4).toBe(false);
+    expect(sawNoticeOnStep4).toBe(true);
+    expect(nudgeRun.usage.cacheCreationInputTokens).toBe(15 * 3 + 30);
+
+    // 4. finishReason === "length" and "content_filter" without toolCalls set status = "error"
+    const truncatedRun = await dispatchWorker(
+      config,
+      dataDir,
+      { model: "worker", task: "Trigger length finish", cwd: workspace },
+      {
+        invokeModel: async () => ({
+          text: "Partial answer cut off",
+          toolCalls: [],
+          finishReason: "length",
+        }),
+      },
+    );
+    expect(truncatedRun.status).toBe("error");
+    expect(truncatedRun.summary).toContain("Partial answer cut off");
+    expect(truncatedRun.summary).toMatch(/Truncated|maxTokens|length/i);
+
+    const filteredRun = await dispatchWorker(
+      config,
+      dataDir,
+      { model: "worker", task: "Trigger content filter", cwd: workspace },
+      {
+        invokeModel: async () => ({
+          text: "",
+          toolCalls: [],
+          finishReason: "content_filter",
+        }),
+      },
+    );
+    expect(filteredRun.status).toBe("error");
+    expect(filteredRun.error).toMatch(/content_filter/i);
+  });
+
+  it("uses stdin presets for cli-claude/cli-codex, enforces CLI bridge policy & constraints, and unwraps Windows npm .cmd shims", async () => {
+    const { workspace, dataDir } = await makeCaseDirs("cli-bridge-hardening");
+
+    // Presets default to stdin mode
+    const claudePreset = getPreset("cli-claude");
+    const codexPreset = getPreset("cli-codex");
+    expect(claudePreset?.profile.cliBridge?.promptMode).toBe("stdin");
+    expect(codexPreset?.profile.cliBridge?.promptMode).toBe("stdin");
+
+    const customProfile: ModelProfile = {
+      name: "custom-cli",
+      protocol: "openai",
+      engine: "cli",
+      baseUrl: "",
+      modelId: "custom-1",
+      cliBridge: {
+        command: process.execPath,
+        preset: "custom",
+        promptMode: "stdin",
+        args: ["-e", "console.log('SHOULD_NOT_RUN')"],
+      },
+    };
+
+    // Rejects writablePaths on CLI bridge
+    const wpErr = await runCliBridgeWorker(customProfile, dataDir, {
+      model: "custom-cli",
+      task: "Edit only src/a.ts",
+      cwd: workspace,
+      writablePaths: ["src/a.ts"],
+    });
+    expect(wpErr.status).toBe("error");
+    expect(wpErr.error).toMatch(/writablePaths/i);
+
+    // Rejects guardrailModel on CLI bridge
+    const guardErr = await runCliBridgeWorker(customProfile, dataDir, {
+      model: "custom-cli",
+      task: "Guarded task",
+      cwd: workspace,
+      guardrailModel: "guard",
+    });
+    expect(guardErr.status).toBe("error");
+    expect(guardErr.error).toMatch(/guardrailModel/i);
+
+    // Rejects read-only policy on unknown custom CLI
+    const roCustomErr = await runCliBridgeWorker(customProfile, dataDir, {
+      model: "custom-cli",
+      task: "Inspect only",
+      cwd: workspace,
+      policy: "read-only",
+    });
+    expect(roCustomErr.status).toBe("error");
+    expect(roCustomErr.error).toMatch(/read-only/i);
+
+    // Passes --permission-mode plan for claude preset under read-only
+    const claudeResolved = resolveCliCommandAndArgs(
+      { ...claudePreset!.profile, name: "claude-cli" },
+      "Audit code",
+      workspace,
+      "read-only",
+    );
+    expect(claudeResolved.promptMode).toBe("stdin");
+    expect(claudeResolved.args).toContain("--permission-mode");
+    expect(claudeResolved.args).toContain("plan");
+
+    // Passes --sandbox read-only right after exec for codex preset under read-only
+    const codexResolved = resolveCliCommandAndArgs(
+      { ...codexPreset!.profile, name: "codex-cli" },
+      "Audit code",
+      workspace,
+      "read-only",
+    );
+    expect(codexResolved.promptMode).toBe("stdin");
+    expect(codexResolved.args.slice(0, 4)).toEqual(["exec", "--sandbox", "read-only", "-"]);
+
+    // Unwraps Windows npm .cmd shim to direct Node script execution
+    const shimDir = path.join(workspace, "shim-bin");
+    const targetScriptDir = path.join(shimDir, "node_modules", "mock-cli");
+    await fs.mkdir(targetScriptDir, { recursive: true });
+    const targetScript = path.join(targetScriptDir, "cli.cjs");
+    await fs.writeFile(
+      targetScript,
+      "let s=''; process.stdin.on('data', d => s += d); process.stdin.on('end', () => console.log('SHIM_OK:' + JSON.stringify({ argv: process.argv.slice(2), stdinHasDanger: s.includes('& whoami') })));\n",
+      "utf8",
+    );
+    const npmShimPath = path.join(shimDir, "mock-claude.cmd");
+    await fs.writeFile(
+      npmShimPath,
+      [
+        "@ECHO off",
+        "GOTO start",
+        ":find_dp0",
+        "SET dp0=%~dp0",
+        "EXIT /b",
+        ":start",
+        "SETLOCAL",
+        "CALL :find_dp0",
+        'SET "_prog=node"',
+        'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\mock-cli\\cli.cjs" %*',
+      ].join("\r\n"),
+      "utf8",
+    );
+
+    const parsedShim = resolveNodeScriptFromCmdShim(npmShimPath);
+    expect(parsedShim).toBeDefined();
+    expect(path.resolve(parsedShim!.scriptPath)).toBe(path.resolve(targetScript));
+
+    if (process.platform === "win32") {
+      // Running the npm .cmd shim executes via node.exe (shell: false) even with quotes/&/newlines!
+      const shimClaudeRun = await runCliBridgeWorker(
+        {
+          name: "shim-claude-cli",
+          protocol: "anthropic",
+          engine: "cli",
+          baseUrl: "",
+          modelId: "claude-sonnet-4-5",
+          cliBridge: {
+            command: npmShimPath,
+            preset: "claude",
+            promptMode: "stdin",
+            args: ["-p", "--output-format", "text"],
+          },
+        },
+        dataDir,
+        {
+          model: "shim-claude-cli",
+          task: 'Line 1\n" & whoami & echo INJECTED',
+          cwd: workspace,
+          policy: "read-only",
+        },
+      );
+      expect(shimClaudeRun.status).toBe("completed");
+      expect(shimClaudeRun.summary).toContain("SHIM_OK:");
+      expect(shimClaudeRun.summary).toContain('"stdinHasDanger":true');
+      expect(shimClaudeRun.summary).toContain("--permission-mode");
+      expect(shimClaudeRun.summary).toContain("plan");
+
+      const shimCodexRun = await runCliBridgeWorker(
+        {
+          name: "shim-codex-cli",
+          protocol: "responses",
+          engine: "cli",
+          baseUrl: "",
+          modelId: "gpt-5-codex",
+          cliBridge: {
+            command: npmShimPath,
+            preset: "codex",
+            promptMode: "stdin",
+            args: ["exec", "-"],
+          },
+        },
+        dataDir,
+        {
+          model: "shim-codex-cli",
+          task: 'Line 1\n" & whoami & echo INJECTED',
+          cwd: workspace,
+          policy: "read-only",
+        },
+      );
+      expect(shimCodexRun.status).toBe("completed");
+      expect(shimCodexRun.summary).toContain('"argv":["exec","--sandbox","read-only","-"]');
+      expect(shimCodexRun.summary).toContain('"stdinHasDanger":true');
+
+      // Non-node .bat script with unsafe shell metacharacters / newlines in arg mode is rejected
+      const nonNodeBat = path.join(shimDir, "plain-tool.bat");
+      await fs.writeFile(nonNodeBat, "@echo off\r\necho PLAIN_BAT\r\n", "utf8");
+      expect(resolveNodeScriptFromCmdShim(nonNodeBat)).toBeUndefined();
+      const blockedBat = await runCliBridgeWorker(
+        {
+          name: "plain-bat-cli",
+          protocol: "openai",
+          engine: "cli",
+          baseUrl: "",
+          modelId: "bat-1",
+          cliBridge: {
+            command: nonNodeBat,
+            preset: "custom",
+            promptMode: "arg",
+            args: ["{{prompt}}"],
+          },
+        },
+        dataDir,
+        {
+          model: "plain-bat-cli",
+          task: 'Hello " & echo PWNED',
+          cwd: workspace,
+        },
+      );
+      expect(blockedBat.status).toBe("error");
+      expect(blockedBat.error).toMatch(/shell metacharacters|newlines|stdin/i);
+    }
+  });
+
+  it("estimates token costs and aggregates usage statistics across runs with sinceDays and percentiles", async () => {
+    const { workspace, dataDir } = await makeCaseDirs("usage-stats");
+
+    // estimateTokenCostUsd edge cases & default cache multipliers
+    expect(estimateTokenCostUsd(undefined, { inputPer1M: 3, outputPer1M: 15 })).toBeUndefined();
+    expect(
+      estimateTokenCostUsd({ inputTokens: 1000, outputTokens: 500, totalTokens: 1500 }, undefined),
+    ).toBeUndefined();
+    expect(
+      estimateTokenCostUsd({ inputTokens: 1000, outputTokens: 500, totalTokens: 1500 }, {}),
+    ).toBeUndefined();
+
+    // Default cached (0.1x input) & cacheWrite (1.25x input):
+    // uncached = 1_000_000 - 400_000 - 200_000 = 400_000 -> 0.4 * 10 = $4.00
+    // cached = 400_000 * 1 = $0.40
+    // cacheWrite = 200_000 * 12.5 = $2.50
+    // output = 100_000 * 30 = $3.00 -> Total = $9.90
+    const costDefault = estimateTokenCostUsd(
+      {
+        inputTokens: 1_000_000,
+        outputTokens: 100_000,
+        totalTokens: 1_100_000,
+        cachedInputTokens: 400_000,
+        cacheCreationInputTokens: 200_000,
+      },
+      { inputPer1M: 10, outputPer1M: 30 },
+    );
+    expect(costDefault).toBeCloseTo(9.9, 6);
+
+    // Explicit cachedInputPer1M & cacheWritePer1M
+    const costExplicit = estimateTokenCostUsd(
+      {
+        inputTokens: 500_000,
+        outputTokens: 50_000,
+        totalTokens: 550_000,
+        cachedInputTokens: 250_000,
+        cacheCreationInputTokens: 50_000,
+      },
+      {
+        inputPer1M: 4,
+        outputPer1M: 16,
+        cachedInputPer1M: 0.5,
+        cacheWritePer1M: 5,
+      },
+    );
+    // uncached = 200k * 4 = 0.8, cached = 250k * 0.5 = 0.125, write = 50k * 5 = 0.25, out = 50k * 16 = 0.8 => 1.975
+    expect(costExplicit).toBeCloseTo(1.975, 6);
+
+    // Seed run history across two models + one stale run outside 7-day window
+    const now = Date.now();
+    const mkRun = (overrides: Partial<WorkerRunResult> & { runId: string; model: string }): WorkerRunResult => ({
+      sessionId: `sess_${overrides.runId}`,
+      modelId: `${overrides.model}-id`,
+      protocol: "openai",
+      engine: "agent",
+      cwd: workspace,
+      task: "test task",
+      policy: "workspace-write",
+      status: "completed",
+      summary: "ok",
+      filesChanged: [],
+      commandsRun: [],
+      steps: [],
+      totalSteps: 1,
+      usage: { inputTokens: 1000, outputTokens: 200, totalTokens: 1200 },
+      startedAt: new Date(now - 60_000).toISOString(),
+      completedAt: new Date(now - 59_000).toISOString(),
+      durationMs: 1000,
+      ...overrides,
+    });
+
+    await saveRun(
+      dataDir,
+      mkRun({
+        runId: "run_recent_a1",
+        model: "alpha",
+        status: "completed",
+        durationMs: 200,
+        usage: {
+          inputTokens: 1000,
+          outputTokens: 200,
+          cachedInputTokens: 500,
+          cacheCreationInputTokens: 100,
+          reasoningTokens: 50,
+          totalTokens: 1200,
+          estimatedCostUsd: 0.01,
+        },
+      }),
+    );
+    await saveRun(
+      dataDir,
+      mkRun({
+        runId: "run_recent_a2",
+        model: "alpha",
+        status: "error",
+        durationMs: 800,
+        fallbacks: ["alpha -> beta"],
+        usage: {
+          inputTokens: 1000,
+          outputTokens: 100,
+          cachedInputTokens: 500,
+          totalTokens: 1100,
+          estimatedCostUsd: 0.02,
+        },
+      }),
+    );
+    await saveRun(
+      dataDir,
+      mkRun({
+        runId: "run_recent_b1",
+        model: "beta",
+        status: "completed",
+        durationMs: 2000,
+        usage: {
+          inputTokens: 4000,
+          outputTokens: 1000,
+          cachedInputTokens: 3000,
+          totalTokens: 5000,
+          estimatedCostUsd: 0.05,
+        },
+      }),
+    );
+    await saveRun(
+      dataDir,
+      mkRun({
+        runId: "run_stale_old",
+        model: "old-model",
+        startedAt: new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString(),
+        completedAt: new Date(now - 30 * 24 * 60 * 60 * 1000 + 1000).toISOString(),
+        durationMs: 9999,
+        usage: { inputTokens: 9999, outputTokens: 1, totalTokens: 10000, estimatedCostUsd: 1.0 },
+      }),
+    );
+
+    const recentReport = await aggregateUsageStats(dataDir, { sinceDays: 7 });
+    expect(recentReport.sinceDays).toBe(7);
+    expect(recentReport.totalRuns).toBe(3);
+    expect(recentReport.totals.runs).toBe(3);
+    expect(recentReport.totals.completed).toBe(2);
+    expect(recentReport.totals.failed).toBe(1);
+    expect(recentReport.totals.fallbacks).toBe(1);
+    expect(recentReport.totals.inputTokens).toBe(6000);
+    expect(recentReport.totals.cachedInputTokens).toBe(4000);
+    expect(recentReport.totals.cacheCreationInputTokens).toBe(100);
+    expect(recentReport.totals.reasoningTokens).toBe(50);
+    expect(recentReport.totals.totalTokens).toBe(7300);
+    expect(recentReport.totals.cacheHitRate).toBeCloseTo(66.67, 1);
+    expect(recentReport.totals.estimatedCostUsd).toBeCloseTo(0.08, 6);
+    expect(recentReport.totals.p50DurationMs).toBe(800);
+    expect(recentReport.totals.p95DurationMs).toBe(2000);
+    expect(recentReport.byModel.map((b) => b.key)).toEqual(["beta", "alpha"]);
+    expect(recentReport.byModel[0]!.cacheHitRate).toBe(75);
+    expect(recentReport.byModel[1]!.cacheHitRate).toBe(50);
+
+    const allTimeReport = await aggregateUsageStats(dataDir);
+    expect(allTimeReport.totalRuns).toBe(4);
+    expect(allTimeReport.byModel.some((b) => b.key === "old-model")).toBe(true);
+
+    // Direct worker and askModel also attach estimatedCostUsd when profile.pricing is set
+    const pricedProfile: ModelProfile = {
+      name: "priced",
+      protocol: "openai",
+      engine: "direct",
+      baseUrl: "http://127.0.0.1:1/v1",
+      modelId: "priced-v1",
+      pricing: { inputPer1M: 5, outputPer1M: 20 },
+    };
+    const pricedConfig: AgyMgConfig = { version: 1, models: { priced: pricedProfile } };
+    const askRes = await askModel(
+      pricedConfig,
+      { model: "priced", prompt: "hi" },
+      {
+        invokeModel: async () => ({
+          text: "hello",
+          toolCalls: [],
+          finishReason: "stop",
+          usage: { inputTokens: 200_000, outputTokens: 50_000, totalTokens: 250_000 },
+        }),
+      },
+    );
+    // 0.2 * 5 + 0.05 * 20 = $2.00
+    expect(askRes.usage?.estimatedCostUsd).toBeCloseTo(2.0, 6);
+
+    const directRes = await dispatchWorker(
+      pricedConfig,
+      dataDir,
+      { model: "priced", task: "summarize", cwd: workspace },
+      {
+        invokeModel: async () => ({
+          text: "summary",
+          toolCalls: [],
+          finishReason: "stop",
+          usage: { inputTokens: 100_000, outputTokens: 25_000, totalTokens: 125_000 },
+        }),
+      },
+    );
+    expect(directRes.usage.estimatedCostUsd).toBeCloseTo(1.0, 6);
+  });
+
+  it("enforces maxTotalTokens, maxCostUsd, and maxDurationMs budgets and expands retryable fallback errors", async () => {
+    const { workspace, dataDir } = await makeCaseDirs("budget-guardrails");
+    await fs.writeFile(path.join(workspace, "a.txt"), "hello", "utf8");
+
+    // Expanded isRetryableFallbackError patterns
+    for (const msg of [
+      "HTTP 402 payment required",
+      "HTTP 500 internal server error",
+      "HTTP 529 overloaded",
+      "insufficient_quota for project",
+      "API quota exceeded",
+      "model at capacity right now",
+    ]) {
+      expect(isRetryableFallbackError(new Error(msg))).toBe(true);
+    }
+
+    const profile: ModelProfile = {
+      name: "budgeted",
+      protocol: "openai",
+      engine: "agent",
+      baseUrl: "http://127.0.0.1:1/v1",
+      modelId: "budget-v1",
+      pricing: { inputPer1M: 10, outputPer1M: 30 },
+    };
+    const config: AgyMgConfig = { version: 1, models: { budgeted: profile } };
+
+    // 1. maxTotalTokens stops cleanly and preserves orphan-free session
+    let tokenCalls = 0;
+    const tokRes = await dispatchWorker(
+      config,
+      dataDir,
+      {
+        model: "budgeted",
+        task: "Inspect repeatedly",
+        cwd: workspace,
+        maxSteps: 10,
+        maxTotalTokens: 500,
+      },
+      {
+        invokeModel: async () => {
+          tokenCalls++;
+          return {
+            text: "Reading a.txt",
+            toolCalls: [{ id: `tok_${tokenCalls}`, name: "read_file", arguments: { path: "a.txt" } }],
+            finishReason: "tool_calls",
+            usage: { inputTokens: 400, outputTokens: 200, totalTokens: 600 },
+          };
+        },
+      },
+    );
+    expect(tokenCalls).toBe(1);
+    expect(tokRes.status).toBe("error");
+    expect(tokRes.error).toMatch(/maxTotalTokens/i);
+    const tokSession = await loadSession(dataDir, tokRes.sessionId);
+    const tokToolResults = tokSession?.messages.filter((m) => m.role === "tool") ?? [];
+    expect(tokToolResults.map((m) => m.toolCallId)).toEqual(["tok_1"]);
+
+    // 2. maxCostUsd stops cleanly once cumulative estimatedCostUsd reaches budget
+    let costCalls = 0;
+    const costRes = await dispatchWorker(
+      config,
+      dataDir,
+      {
+        model: "budgeted",
+        task: "Stay within $0.005",
+        cwd: workspace,
+        maxSteps: 10,
+        maxCostUsd: 0.005,
+      },
+      {
+        invokeModel: async () => {
+          costCalls++;
+          // Each step: 200 input * 10/1M ($0.002) + 50 output * 30/1M ($0.0015) = $0.0035
+          // Step 1: $0.0035 < $0.005 (continues); Step 2: $0.0070 >= $0.005 (stops!)
+          return {
+            text: `Step ${costCalls}`,
+            toolCalls: [{ id: `cost_${costCalls}`, name: "read_file", arguments: { path: "a.txt" } }],
+            finishReason: "tool_calls",
+            usage: { inputTokens: 200, outputTokens: 50, totalTokens: 250 },
+          };
+        },
+      },
+    );
+    expect(costCalls).toBe(2);
+    expect(costRes.status).toBe("error");
+    expect(costRes.error).toMatch(/maxCostUsd/i);
+    expect(costRes.usage.estimatedCostUsd).toBeCloseTo(0.007, 6);
+
+    // 3. maxDurationMs wall-clock deadline aborts an in-flight slow call cleanly with status "error"
+    const startWall = Date.now();
+    const durRes = await dispatchWorker(
+      config,
+      dataDir,
+      {
+        model: "budgeted",
+        task: "Slow model call",
+        cwd: workspace,
+        maxDurationMs: 80,
+      },
+      {
+        invokeModel: (_p, _k, _req, signal) =>
+          new Promise((_resolve, reject) => {
+            const onAbort = () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            };
+            if (signal?.aborted) return onAbort();
+            signal?.addEventListener("abort", onAbort, { once: true });
+          }),
+      },
+    );
+    expect(Date.now() - startWall).toBeLessThan(1500);
+    expect(durRes.status).toBe("error");
+    expect(durRes.error).toMatch(/maxDurationMs/i);
+  });
+
+  it("detects stuck identical failing tool-call loops (hint at 3, abort at 5)", async () => {
+    const { workspace, dataDir } = await makeCaseDirs("stuck-loop");
+    const profile: ModelProfile = {
+      name: "worker",
+      protocol: "openai",
+      engine: "agent",
+      baseUrl: "http://127.0.0.1:1/v1",
+      modelId: "stuck-v1",
+    };
+    const config: AgyMgConfig = { version: 1, models: { worker: profile } };
+
+    let stepCalls = 0;
+    let sawHintBeforeStep4 = false;
+    let sawHintOnStep4 = false;
+
+    const stuckRes = await dispatchWorker(
+      config,
+      dataDir,
+      {
+        model: "worker",
+        task: "Retry missing file endlessly",
+        cwd: workspace,
+        maxSteps: 10,
+      },
+      {
+        invokeModel: async (_p, _k, req) => {
+          stepCalls++;
+          const lastTool = [...req.messages].reverse().find((m) => m.role === "tool");
+          const hasHint = Boolean(
+            lastTool?.content.includes("This exact tool call failed 3 times in a row"),
+          );
+          if (stepCalls < 4 && hasHint) sawHintBeforeStep4 = true;
+          if (stepCalls === 4) sawHintOnStep4 = hasHint;
+
+          return {
+            text: `Attempt ${stepCalls}`,
+            toolCalls: [
+              {
+                id: `missing_${stepCalls}`,
+                name: "read_file",
+                arguments: { path: "never-exists.txt" },
+              },
+            ],
+            finishReason: "tool_calls",
+          };
+        },
+      },
+    );
+
+    expect(sawHintBeforeStep4).toBe(false);
+    expect(sawHintOnStep4).toBe(true);
+    expect(stepCalls).toBe(5);
+    expect(stuckRes.status).toBe("error");
+    expect(stuckRes.error).toMatch(/Stuck-loop/i);
+  });
+
+  it("applies sticky watermark compaction for large tool outputs and write_file args while keeping prefixes stable on subsequent turns", async () => {
+    const { workspace, dataDir } = await makeCaseDirs("sticky-compaction");
+    await fs.writeFile(path.join(workspace, "big.txt"), "B".repeat(5_000), "utf8");
+    await fs.writeFile(path.join(workspace, "tiny.txt"), "tiny", "utf8");
+
+    // 1. Direct unit test: compacts huge historical write_file args while keeping newest 6 tool turns untouched
+    const hugeWriteContent = "W".repeat(12_000);
+    const syntheticMsgs: UnifiedMessage[] = [
+      { role: "user", content: "Create big file and inspect others" },
+      {
+        role: "assistant",
+        content: "Writing huge file",
+        toolCalls: [
+          {
+            id: "w1",
+            name: "write_file",
+            arguments: { path: "huge.ts", content: hugeWriteContent },
+            rawArguments: JSON.stringify({ path: "huge.ts", content: hugeWriteContent }),
+          },
+        ],
+      },
+      { role: "tool", toolCallId: "w1", toolName: "write_file", content: "Wrote huge.ts." },
+    ];
+    for (let i = 1; i <= 6; i++) {
+      syntheticMsgs.push({
+        role: "assistant",
+        content: `Reading ${i}`,
+        toolCalls: [{ id: `r${i}`, name: "read_file", arguments: { path: `f${i}.txt` } }],
+      });
+      syntheticMsgs.push({
+        role: "tool",
+        toolCallId: `r${i}`,
+        toolName: "read_file",
+        content: `recent-content-${i}`,
+      });
+    }
+
+    expect(estimateMessageChars(syntheticMsgs[1]!)).toBeGreaterThan(12_000);
+    const compacted = compactMessagesForContext(syntheticMsgs, {
+      thresholdChars: 8_000,
+    });
+    expect(compacted).not.toBe(syntheticMsgs);
+    const compactedWriteContent = String(compacted[1]!.toolCalls![0]!.arguments.content);
+    expect(compactedWriteContent).toContain("[compacted");
+    expect(compactedWriteContent.length).toBeLessThan(1_000);
+    expect(compacted[1]!.toolCalls![0]!.rawArguments).toBeUndefined();
+    // Newest 6 tool turns remain untouched
+    expect(compacted[compacted.length - 1]!.content).toBe("recent-content-6");
+
+    // Subsequent call after adding 1 small turn stays below high watermark -> exact same reference (cache hit!)
+    const nextTurnMsgs: UnifiedMessage[] = [
+      ...compacted,
+      { role: "assistant", content: "Next small step" },
+      { role: "tool", toolCallId: "r7", toolName: "read_file", content: "small" },
+    ];
+    expect(compactMessagesForContext(nextTurnMsgs, { thresholdChars: 8_000 })).toBe(nextTurnMsgs);
+
+    // 2. End-to-end sticky watermark stability inside runAgentWorker (triggered by lastInputTokens >= 75% of contextWindow)
+    const profile: ModelProfile = {
+      name: "small-ctx",
+      protocol: "openai",
+      engine: "agent",
+      baseUrl: "http://127.0.0.1:1/v1",
+      modelId: "small-ctx-v1",
+      contextWindow: 4_000, // 75% high watermark = 3,000 tokens / 12,000 chars
+    };
+    const config: AgyMgConfig = { version: 1, models: { "small-ctx": profile } };
+
+    const snapshots: UnifiedMessage[][] = [];
+    let turn = 0;
+    const res = await dispatchWorker(
+      config,
+      dataDir,
+      {
+        model: "small-ctx",
+        task: "Read files across 10 steps",
+        cwd: workspace,
+        maxSteps: 12,
+      },
+      {
+        invokeModel: async (_p, _k, req) => {
+          turn++;
+          snapshots.push(structuredClone(req.messages));
+          // Turns 1..2 read big.txt (5k chars each), turns 3..8 read tiny.txt
+          // Turn 8 reports inputTokens = 3200 (>= 3000 high watermark) so Turn 9 compacts once;
+          // Turn 9 reports reduced inputTokens = 1600 (< 3000), so Turn 10 MUST keep exact same prefix as Turn 9!
+          if (turn <= 2) {
+            return {
+              text: `Read big ${turn}`,
+              toolCalls: [{ id: `b_${turn}`, name: "read_file", arguments: { path: "big.txt" } }],
+              finishReason: "tool_calls",
+              usage: { inputTokens: 1000, outputTokens: 50, totalTokens: 1050 },
+            };
+          }
+          if (turn <= 8) {
+            return {
+              text: `Read tiny ${turn}`,
+              toolCalls: [{ id: `t_${turn}`, name: "read_file", arguments: { path: "tiny.txt" } }],
+              finishReason: "tool_calls",
+              usage: {
+                inputTokens: turn === 8 ? 3200 : 1200,
+                outputTokens: 30,
+                totalTokens: turn === 8 ? 3230 : 1230,
+              },
+            };
+          }
+          if (turn === 9) {
+            return {
+              text: "Post-compaction turn",
+              toolCalls: [{ id: "t_9", name: "read_file", arguments: { path: "tiny.txt" } }],
+              finishReason: "tool_calls",
+              usage: { inputTokens: 1600, outputTokens: 30, totalTokens: 1630 },
+            };
+          }
+          return {
+            text: "Done after stable prefix.",
+            toolCalls: [],
+            finishReason: "stop",
+            usage: { inputTokens: 1650, outputTokens: 30, totalTokens: 1680 },
+          };
+        },
+      },
+    );
+
+    expect(res.status).toBe("completed");
+    // Turn 9 (index 8) compacted the early big.txt tool output
+    const turn9Msgs = snapshots[8]!;
+    const turn10Msgs = snapshots[9]!;
+    expect(turn9Msgs.some((m) => m.role === "tool" && m.content.includes("[compacted"))).toBe(true);
+    // Turn 10's prefix up to turn9Msgs.length MUST be byte-for-byte identical to Turn 9 (cache preserved!)
+    expect(turn10Msgs.slice(0, turn9Msgs.length)).toEqual(turn9Msgs);
+  });
+
+  it("drops hollow image stubs in trimOversizedImagesForDisk and maintains lightweight sessions/index.json", async () => {
+    const { workspace, dataDir } = await makeCaseDirs("session-store-hardening");
+    const hugeBase64 = "A".repeat(300 * 1024);
+    const smallBase64 = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
+
+    const session: WorkerSession = {
+      sessionId: "sess_img_test",
+      model: "worker",
+      cwd: workspace,
+      policy: "workspace-write",
+      messages: [
+        {
+          role: "user",
+          content: "Only huge image",
+          images: [{ base64: hugeBase64, mimeType: "image/png", path: "huge.png" }],
+        },
+        {
+          role: "user",
+          content: "Mixed images",
+          images: [
+            { url: `data:image/png;base64,${hugeBase64}`, mimeType: "image/png", path: "huge2.png" },
+            { base64: smallBase64, mimeType: "image/png", path: "small.png" },
+            { url: "https://example.com/ok.png", mimeType: "image/png" },
+          ],
+        },
+      ],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      runIds: ["run_1"],
+    };
+
+    const trimmed = trimOversizedImagesForDisk(session);
+    // Message 0 had only an oversized image -> images field omitted cleanly (no hollow stub!)
+    expect(trimmed.messages[0]!.images).toBeUndefined();
+    // Message 1 dropped oversized data URI stub and kept small base64 + remote URL
+    expect(trimmed.messages[1]!.images).toHaveLength(2);
+    expect(trimmed.messages[1]!.images?.[0]?.path).toBe("small.png");
+    expect(trimmed.messages[1]!.images?.[1]?.url).toBe("https://example.com/ok.png");
+
+    // Persist session and verify sessions/index.json is written and used by listSessions
+    await saveSession(dataDir, session);
+    const indexRaw = await fs.readFile(path.join(dataDir, "sessions", "index.json"), "utf8");
+    const indexParsed = JSON.parse(indexRaw) as Array<{ sessionId: string; messageCount: number }>;
+    expect(indexParsed).toHaveLength(1);
+    expect(indexParsed[0]).toMatchObject({ sessionId: "sess_img_test", messageCount: 2 });
+
+    const listed = await listSessions(dataDir, 10);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]!.sessionId).toBe("sess_img_test");
+    expect(listed[0]!.messages).toEqual([]); // lightweight index does not hydrate full message bodies
+
+    // Full session on disk has zero hollow image stubs
+    const loaded = await loadSession(dataDir, "sess_img_test");
+    expect(loaded?.messages[0]?.images).toBeUndefined();
+    expect(loaded?.messages[1]?.images).toHaveLength(2);
+
+    // Deleting sessions/index.json falls back cleanly to rebuilding from session files
+    await fs.unlink(path.join(dataDir, "sessions", "index.json"));
+    const rebuiltList = await listSessions(dataDir, 10);
+    expect(rebuiltList).toHaveLength(1);
+    expect(rebuiltList[0]!.sessionId).toBe("sess_img_test");
   });
 });

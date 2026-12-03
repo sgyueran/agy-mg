@@ -1,12 +1,16 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { runDoctor } from "../src/config/doctor.js";
 import {
   buildMagpieModelProfiles,
+  clearMagpieDetectionCache,
   detectMagpie,
   parseMagpieGroupsOutput,
   parseMagpieModelsOutput,
@@ -858,6 +862,248 @@ describe("OMP model-roles resolution & fallback chains", () => {
       ).rejects.toThrow(/does not support thinking effort/i);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes concurrent config writes, resolves colon aliases before stripping :effort, and preserves supportedThinkingLevels", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-mg-s2-cfg-"));
+    try {
+      // 1. Concurrent upsertModel writes must not lose models
+      await Promise.all(
+        ["m1", "m2", "m3", "m4", "m5"].map((alias) =>
+          upsertModel(
+            tmpDir,
+            createProfileFromPreset("openai", alias, { modelId: `model-${alias}` }),
+          ),
+        ),
+      );
+      const afterConcurrent = await loadConfig(tmpDir);
+      expect(Object.keys(afterConcurrent.models).sort()).toEqual([
+        "m1",
+        "m2",
+        "m3",
+        "m4",
+        "m5",
+      ]);
+
+      // 2. Colon-alias resolution checks exact alias before stripping :effort suffix
+      await upsertModel(
+        tmpDir,
+        createProfileFromPreset("openai", "ollama:low", {
+          modelId: "qwen3:32b",
+          supportedThinkingLevels: ["low", "high"],
+        }),
+      );
+      const cfgWithColon = await updateSettings(tmpDir, {
+        roleBindings: { smol: "ollama:low" },
+      });
+      expect(cfgWithColon.roleBindings?.smol).toBe("ollama:low");
+      expect(getModel(cfgWithColon, "ollama:low")?.name).toBe("ollama:low");
+      expect(getModel(cfgWithColon, "ollama:low")?.reasoningEffort).toBeUndefined();
+      // Appending :high on top of colon-alias applies effort override cleanly
+      expect(getModel(cfgWithColon, "ollama:low:high")?.name).toBe("ollama:low");
+      expect(getModel(cfgWithColon, "ollama:low:high")?.reasoningEffort).toBe("high");
+      // Bound role resolves exact colon-alias
+      expect(getModel(cfgWithColon, "smol")?.name).toBe("ollama:low");
+
+      // 3. upsertModel preserves existing.supportedThinkingLevels when modelId & protocol are unchanged
+      await upsertModel(
+        tmpDir,
+        {
+          name: "ollama:low",
+          protocol: "openai",
+          engine: "agent",
+          baseUrl: "http://127.0.0.1:11434/v1",
+          modelId: "qwen3:32b",
+          description: "updated description only",
+        },
+      );
+      const preserved = await loadConfig(tmpDir);
+      expect(preserved.models["ollama:low"]?.supportedThinkingLevels).toEqual([
+        "low",
+        "high",
+      ]);
+
+      // Changing modelId re-infers supportedThinkingLevels
+      await upsertModel(
+        tmpDir,
+        {
+          name: "ollama:low",
+          protocol: "openai",
+          engine: "agent",
+          baseUrl: "http://127.0.0.1:11434/v1",
+          modelId: "gpt-4o",
+        },
+      );
+      const reInferred = await loadConfig(tmpDir);
+      expect(reInferred.models["ollama:low"]?.supportedThinkingLevels).toEqual([]);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("caches detectMagpie for 30s (with forceRefresh bypass) and passes entry.efforts into buildMagpieModelProfiles", async () => {
+    clearMagpieDetectionCache();
+
+    // Verify entry.efforts is forwarded into inferSupportedThinkingLevels
+    const profiles = buildMagpieModelProfiles({
+      installed: true,
+      running: true,
+      gatewayUrl: "http://127.0.0.1:3425/v1",
+      models: [
+        {
+          id: "custom/opaque-model",
+          provider: "custom",
+          displayName: "Opaque",
+          efforts: ["low", "max"],
+          isGroup: false,
+        },
+      ],
+      providers: [],
+    });
+    expect(profiles[0]?.supportedThinkingLevels).toEqual(["low", "max"]);
+
+    // Verify detectMagpie TTL cache returns cached result and forceRefresh bypasses it
+    const tmpBinDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-mg-magpie-cache-"));
+    try {
+      const missingBinary = path.join(tmpBinDir, "definitely-missing-magpie-bin");
+      const first = await detectMagpie({ binaryPath: missingBinary, timeoutMs: 200 });
+      expect(first.installed).toBe(false);
+
+      // Cached hit returns identical cloned object without throwing
+      const second = await detectMagpie({ binaryPath: missingBinary, timeoutMs: 200 });
+      expect(second).toEqual(first);
+      expect(second).not.toBe(first);
+
+      // forceRefresh re-probes cleanly
+      const third = await detectMagpie({
+        binaryPath: missingBinary,
+        timeoutMs: 200,
+        forceRefresh: true,
+      });
+      expect(third.installed).toBe(false);
+    } finally {
+      clearMagpieDetectionCache();
+      await fs.rm(tmpBinDir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs doctor diagnostics covering plugin integrity, dual-config conflicts, env vars, roleBindings, and network probes", async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "agy-mg-doctor-"));
+    const fakeHome = path.join(tmpRoot, "home");
+    const dataDir = path.join(fakeHome, ".gemini", "config", "agy-mg");
+    const pluginDataDir = path.join(fakeHome, ".gemini", "antigravity", "plugin_data", "agy-mg");
+    const pluginDir = path.join(fakeHome, ".gemini", "config", "plugins", "agy-mg");
+
+    const pkgJson = JSON.parse(
+      await fs.readFile(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf8"),
+    ) as { version: string };
+    const createValidPluginDir = async (dir: string, version = pkgJson.version) => {
+      const files: Record<string, string> = {
+        "plugin.json": JSON.stringify({ name: "agy-mg", version }),
+        "mcp_config.json": "{}",
+        "hooks.json": "{}",
+        "hooks/pre-invocation.mjs": "export {};",
+        "dist/mcp-server.mjs": "export {};",
+        "dist/cli.mjs": "export {};",
+        "dist/ui/app.html": "<!doctype html>",
+      };
+      for (const [rel, body] of Object.entries(files)) {
+        const dest = path.join(dir, rel);
+        await fs.mkdir(path.dirname(dest), { recursive: true });
+        await fs.writeFile(dest, body, "utf8");
+      }
+    };
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [{ finish_reason: "stop", message: { content: "pong" } }],
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as AddressInfo).port;
+
+    try {
+      await createValidPluginDir(pluginDir);
+      await upsertModel(dataDir, {
+        name: "worker",
+        protocol: "openai",
+        engine: "agent",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: "${DOCTOR_TEST_KEY}",
+        modelId: "gpt-4.1",
+      });
+      await updateSettings(dataDir, {
+        roleBindings: { task: "worker", slow: "native:gemini-4-neon:high" },
+      });
+
+      const baseEnv: NodeJS.ProcessEnv = {
+        HOME: fakeHome,
+        USERPROFILE: fakeHome,
+        DOCTOR_TEST_KEY: "sk-doctor-live-secret-9999",
+      };
+
+      // 1. Healthy report + live network probe
+      const healthy = await runDoctor({
+        dataDir,
+        pluginDir,
+        probeNetwork: true,
+        env: baseEnv,
+      });
+      expect(healthy.ok).toBe(true);
+      expect(healthy.checks.every((c) => c.status === "pass")).toBe(true);
+      expect(JSON.stringify(healthy)).not.toContain("sk-doctor-live-secret-9999");
+
+      // 2. Dual-config conflict warning + missing env var + stale role binding + missing plugin file
+      await fs.mkdir(pluginDataDir, { recursive: true });
+      await fs.writeFile(
+        path.join(pluginDataDir, "config.json"),
+        JSON.stringify({
+          version: 1,
+          models: {
+            other: {
+              name: "other",
+              protocol: "openai",
+              engine: "agent",
+              baseUrl: "https://api.example.com/v1",
+              modelId: "gpt-4o",
+            },
+          },
+        }),
+        "utf8",
+      );
+      // Inject a dangling roleBinding directly into raw config.json
+      const rawCfg = JSON.parse(
+        await fs.readFile(path.join(dataDir, "config.json"), "utf8"),
+      ) as Record<string, unknown>;
+      rawCfg.roleBindings = { task: "worker", broken: "deleted-alias" };
+      await fs.writeFile(
+        path.join(dataDir, "config.json"),
+        JSON.stringify(rawCfg, null, 2),
+        "utf8",
+      );
+      await fs.rm(path.join(pluginDir, "dist", "ui", "app.html"));
+
+      const broken = await runDoctor({
+        dataDir,
+        pluginDir,
+        env: { HOME: fakeHome, USERPROFILE: fakeHome },
+      });
+      expect(broken.ok).toBe(false);
+      const byId = Object.fromEntries(broken.checks.map((c) => [c.id, c]));
+      expect(byId["node-version"]?.status).toBe("pass");
+      expect(byId["plugin-install"]?.status).toBe("fail");
+      expect(byId["data-dir"]?.status).toBe("warn");
+      expect(byId["models-env"]?.status).toBe("warn");
+      expect(byId["models-env"]?.detail).toContain("DOCTOR_TEST_KEY");
+      expect(byId["role-bindings"]?.status).toBe("warn");
+      expect(byId["role-bindings"]?.detail).toContain("deleted-alias");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
 });

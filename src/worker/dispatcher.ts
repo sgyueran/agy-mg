@@ -29,6 +29,12 @@ import type {
   WorkerStepEvent,
 } from "../types.js";
 import {
+  createLinkedAbortController,
+  registerActiveRun,
+  unregisterActiveRun,
+  updateActiveRun,
+} from "./active-runs.js";
+import {
   isRetryableFallbackError,
   runAgentWorker,
   type AgentWorkerDeps,
@@ -42,6 +48,7 @@ import {
   saveSession,
 } from "./session-store.js";
 import { truncateToolOutput } from "./tools.js";
+import { estimateTokenCostUsd } from "./usage-stats.js";
 
 export type WorkerDispatchDeps = AgentWorkerDeps;
 
@@ -147,141 +154,172 @@ async function runDirectWorker(
     : undefined;
   const sessionId = options.sessionId || generateSessionId();
 
-  const systemParts: string[] = [];
-  if (profile.systemPrompt?.trim()) systemParts.push(profile.systemPrompt.trim());
-  if (options.plan?.trim()) systemParts.push(`Lead model plan:\n${options.plan.trim()}`);
-  if (options.files && options.files.length > 0) {
-    systemParts.push(`Relevant files:\n${options.files.map((f) => `- ${f}`).join("\n")}`);
-  }
-  const systemPrompt =
-    existingSession?.systemPrompt ?? (systemParts.join("\n\n") || undefined);
+  const { controller: runController, cleanup: cleanupAbort } =
+    createLinkedAbortController(options.signal);
+  const runSignal = runController.signal;
 
-  const messages: UnifiedMessage[] = existingSession
-    ? [...existingSession.messages]
-    : [];
-  const attachedImages = options.images?.length
-    ? await resolveImageAttachments(options.images, resolvedCwd)
-    : [];
-  messages.push({
-    role: "user",
-    content: options.task,
-    ...(attachedImages.length > 0 ? { images: attachedImages } : {}),
-  });
-
-  const steps: WorkerStepEvent[] = [];
-  let status: WorkerRunResult["status"] = "completed";
-  let summary = "";
-  let error: string | undefined;
-  let usage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  registerActiveRun(
+    {
+      runId,
+      sessionId,
+      model: profile.name,
+      label: options.label,
+      task: truncateToolOutput(options.task, 300),
+      cwd: resolvedCwd,
+      startedAt,
+      currentStep: 1,
+      maxSteps: 1,
+      totalTokens: 0,
+    },
+    runController,
+  );
 
   try {
-    const res = await callModel(
-      profile,
-      apiKey,
-      {
-        systemPrompt,
-        messages,
-        temperature: profile.temperature,
-        maxTokens: profile.maxTokens,
-        reasoningEffort: profile.reasoningEffort,
-        timeoutMs: options.timeoutMs ?? profile.timeoutMs,
-        stream: true,
-        enablePromptCache: true,
-      },
-      options.signal,
-    );
-
-    const safeText = redactSecretText(res.text || "", secrets);
-    const safeReasoning = res.reasoning
-      ? redactSecretText(res.reasoning, secrets)
-      : undefined;
-    if (res.usage) {
-      usage = { ...res.usage };
+    const systemParts: string[] = [];
+    if (profile.systemPrompt?.trim()) systemParts.push(profile.systemPrompt.trim());
+    if (options.plan?.trim()) systemParts.push(`Lead model plan:\n${options.plan.trim()}`);
+    if (options.files && options.files.length > 0) {
+      systemParts.push(`Relevant files:\n${options.files.map((f) => `- ${f}`).join("\n")}`);
     }
-    summary = safeText.trim() || safeReasoning?.trim() || "(empty response)";
+    const systemPrompt =
+      existingSession?.systemPrompt ?? (systemParts.join("\n\n") || undefined);
+
+    const messages: UnifiedMessage[] = existingSession
+      ? [...existingSession.messages]
+      : [];
+    const attachedImages = options.images?.length
+      ? await resolveImageAttachments(options.images, resolvedCwd)
+      : [];
     messages.push({
-      role: "assistant",
-      content: safeText,
-      reasoning: safeReasoning,
+      role: "user",
+      content: options.task,
+      ...(attachedImages.length > 0 ? { images: attachedImages } : {}),
     });
 
-    const stepEvent: WorkerStepEvent = {
-      step: 1,
-      timestamp: new Date().toISOString(),
-      kind: "assistant",
-      text: safeText || undefined,
-      reasoning: safeReasoning,
-      usage: res.usage,
-      durationMs: res.latencyMs ?? Date.now() - startMs,
-    };
-    steps.push(stepEvent);
-    options.onStep?.(stepEvent);
-  } catch (err: unknown) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    const safeMsg = redactSecretText(rawMsg, secrets);
-    if (options.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
-      status = "aborted";
-      error = "Direct worker run aborted.";
-    } else {
-      status = "error";
-      error = safeMsg;
+    const steps: WorkerStepEvent[] = [];
+    let status: WorkerRunResult["status"] = "completed";
+    let summary = "";
+    let error: string | undefined;
+    let usage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+
+    try {
+      const res = await callModel(
+        profile,
+        apiKey,
+        {
+          systemPrompt,
+          messages,
+          temperature: profile.temperature,
+          maxTokens: profile.maxTokens,
+          reasoningEffort: profile.reasoningEffort,
+          timeoutMs: options.timeoutMs ?? profile.timeoutMs,
+          stream: true,
+          enablePromptCache: true,
+        },
+        runSignal,
+      );
+
+      const safeText = redactSecretText(res.text || "", secrets);
+      const safeReasoning = res.reasoning
+        ? redactSecretText(res.reasoning, secrets)
+        : undefined;
+      if (res.usage) {
+        const cost =
+          res.usage.estimatedCostUsd ?? estimateTokenCostUsd(res.usage, profile.pricing);
+        usage = {
+          ...res.usage,
+          ...(cost !== undefined ? { estimatedCostUsd: cost } : {}),
+        };
+        updateActiveRun(runId, { totalTokens: usage.totalTokens });
+      }
+      summary = safeText.trim() || safeReasoning?.trim() || "(empty response)";
+      messages.push({
+        role: "assistant",
+        content: safeText,
+        reasoning: safeReasoning,
+      });
+
+      const stepEvent: WorkerStepEvent = {
+        step: 1,
+        timestamp: new Date().toISOString(),
+        kind: "assistant",
+        text: safeText || undefined,
+        reasoning: safeReasoning,
+        usage: res.usage ? usage : undefined,
+        durationMs: res.latencyMs ?? Date.now() - startMs,
+      };
+      steps.push(stepEvent);
+      options.onStep?.(stepEvent);
+    } catch (err: unknown) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeMsg = redactSecretText(rawMsg, secrets);
+      if (runSignal.aborted || (err instanceof Error && err.name === "AbortError")) {
+        status = "aborted";
+        error = "Direct worker run aborted.";
+      } else {
+        status = "error";
+        error = safeMsg;
+      }
+      summary = error;
+      const errEvent: WorkerStepEvent = {
+        step: 1,
+        timestamp: new Date().toISOString(),
+        kind: "error",
+        text: error,
+        isError: true,
+        durationMs: Date.now() - startMs,
+      };
+      steps.push(errEvent);
+      options.onStep?.(errEvent);
     }
-    summary = error;
-    const errEvent: WorkerStepEvent = {
-      step: 1,
-      timestamp: new Date().toISOString(),
-      kind: "error",
-      text: error,
-      isError: true,
-      durationMs: Date.now() - startMs,
+
+    const completedAt = new Date().toISOString();
+    const durationMs = Date.now() - startMs;
+
+    const updatedSession: WorkerSession = {
+      sessionId,
+      model: profile.name,
+      cwd: resolvedCwd,
+      policy,
+      systemPrompt,
+      messages,
+      createdAt: existingSession?.createdAt ?? startedAt,
+      updatedAt: completedAt,
+      runIds: [...(existingSession?.runIds ?? []), runId],
     };
-    steps.push(errEvent);
-    options.onStep?.(errEvent);
+
+    const result: WorkerRunResult = {
+      runId,
+      sessionId,
+      model: profile.name,
+      modelId: profile.modelId,
+      protocol: profile.protocol,
+      engine: "direct",
+      cwd: resolvedCwd,
+      task: options.task,
+      plan: options.plan,
+      label: options.label,
+      policy,
+      status,
+      summary: truncateToolOutput(summary, 16_000),
+      error,
+      filesChanged: [],
+      commandsRun: [],
+      steps,
+      totalSteps: 1,
+      usage,
+      startedAt,
+      completedAt,
+      durationMs,
+    };
+
+    await saveSession(dataDir, updatedSession, secrets);
+    await saveRun(dataDir, result, secrets);
+    return result;
+  } finally {
+    cleanupAbort();
+    unregisterActiveRun(runId);
   }
-
-  const completedAt = new Date().toISOString();
-  const durationMs = Date.now() - startMs;
-
-  const updatedSession: WorkerSession = {
-    sessionId,
-    model: profile.name,
-    cwd: resolvedCwd,
-    policy,
-    systemPrompt,
-    messages,
-    createdAt: existingSession?.createdAt ?? startedAt,
-    updatedAt: completedAt,
-    runIds: [...(existingSession?.runIds ?? []), runId],
-  };
-
-  const result: WorkerRunResult = {
-    runId,
-    sessionId,
-    model: profile.name,
-    modelId: profile.modelId,
-    protocol: profile.protocol,
-    engine: "direct",
-    cwd: resolvedCwd,
-    task: options.task,
-    plan: options.plan,
-    label: options.label,
-    policy,
-    status,
-    summary: truncateToolOutput(summary, 16_000),
-    error,
-    filesChanged: [],
-    commandsRun: [],
-    steps,
-    totalSteps: 1,
-    usage,
-    startedAt,
-    completedAt,
-    durationMs,
-  };
-
-  await saveSession(dataDir, updatedSession, secrets);
-  await saveRun(dataDir, result, secrets);
-  return result;
 }
 
 /**
@@ -398,6 +436,17 @@ export async function dispatchWorker(
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
+export interface ParallelDispatchOptions {
+  signal?: AbortSignal;
+  onProgress?: (info: {
+    completed: number;
+    total: number;
+    taskIndex: number;
+    label: string;
+    event: WorkerStepEvent;
+  }) => void;
+}
+
 /**
  * Dispatches multiple independent worker tasks concurrently with bounded concurrency.
  */
@@ -407,6 +456,7 @@ export async function dispatchParallelWorkers(
   tasks: ParallelTaskSpec[],
   concurrency = 3,
   deps?: WorkerDispatchDeps,
+  runOptions?: ParallelDispatchOptions,
 ): Promise<ParallelRunResult> {
   const startMs = Date.now();
   if (tasks.length === 0) {
@@ -419,34 +469,44 @@ export async function dispatchParallelWorkers(
     };
   }
 
-  const limit = Math.max(1, Math.min(Math.floor(concurrency) || 3, 16, tasks.length));
-  const results = new Array<WorkerRunResult>(tasks.length);
+  const total = tasks.length;
+  const limit = Math.max(1, Math.min(Math.floor(concurrency) || 3, 16, total));
+  const results = new Array<WorkerRunResult>(total);
   let nextIndex = 0;
+  let completedCount = 0;
 
   async function workerSlot(): Promise<void> {
     while (true) {
       const idx = nextIndex++;
-      if (idx >= tasks.length) return;
-      const spec = tasks[idx];
+      if (idx >= total) return;
+      const spec = tasks[idx]!;
+      const label = spec.label || spec.model || `task-${idx + 1}`;
       const taskStart = Date.now();
-      try {
-        results[idx] = await dispatchWorker(config, dataDir, spec, deps);
-      } catch (err: unknown) {
+      const env = deps?.env ?? process.env;
+      const profile = getModel(config, spec.model);
+      const guardrailProfile = spec.guardrailModel
+        ? getModel(config, spec.guardrailModel)
+        : undefined;
+      const secrets = [
+        ...collectProfileSecrets(profile, undefined, env),
+        ...collectProfileSecrets(guardrailProfile, undefined, env),
+      ];
+
+      // Skip launching queued tasks if the parallel batch was already aborted
+      if (runOptions?.signal?.aborted) {
         const now = new Date().toISOString();
-        const env = deps?.env ?? process.env;
-        const profile = getModel(config, spec.model);
-        const guardrailProfile = spec.guardrailModel
-          ? getModel(config, spec.guardrailModel)
-          : undefined;
-        const secrets = [
-          ...collectProfileSecrets(profile, undefined, env),
-          ...collectProfileSecrets(guardrailProfile, undefined, env),
-        ];
-        const rawMessage = err instanceof Error ? err.message : String(err);
-        const message = redactSecretText(rawMessage, secrets);
-        results[idx] = {
+        const abortMessage = "Parallel worker task aborted before launch.";
+        const abortEvent: WorkerStepEvent = {
+          step: 1,
+          timestamp: now,
+          kind: "error",
+          text: abortMessage,
+          isError: true,
+          durationMs: 0,
+        };
+        const abortedRun: WorkerRunResult = {
           runId: generateRunId(),
-          sessionId: spec.sessionId || generateSessionId(),
+          sessionId: redactSecretText(spec.sessionId || generateSessionId(), secrets),
           model: spec.model,
           modelId: profile?.modelId ?? spec.model,
           protocol: profile?.protocol ?? "openai",
@@ -456,27 +516,102 @@ export async function dispatchParallelWorkers(
           plan: spec.plan,
           label: spec.label,
           policy: spec.policy ?? profile?.toolPolicy ?? "workspace-write",
-          status: "error",
+          status: "aborted",
+          summary: abortMessage,
+          error: abortMessage,
+          filesChanged: [],
+          commandsRun: [],
+          steps: [abortEvent],
+          totalSteps: 0,
+          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+          startedAt: now,
+          completedAt: now,
+          durationMs: 0,
+        };
+        await saveRun(dataDir, abortedRun, secrets).catch(() => undefined);
+        results[idx] = abortedRun;
+        completedCount++;
+        runOptions?.onProgress?.({
+          completed: completedCount,
+          total,
+          taskIndex: idx,
+          label,
+          event: abortEvent,
+        });
+        continue;
+      }
+
+      try {
+        results[idx] = await dispatchWorker(
+          config,
+          dataDir,
+          {
+            ...spec,
+            signal: runOptions?.signal,
+            onStep: runOptions?.onProgress
+              ? (event) => {
+                  runOptions.onProgress?.({
+                    completed: completedCount,
+                    total,
+                    taskIndex: idx,
+                    label,
+                    event,
+                  });
+                }
+              : undefined,
+          },
+          deps,
+        );
+        completedCount++;
+      } catch (err: unknown) {
+        const now = new Date().toISOString();
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        const message = redactSecretText(rawMessage, secrets);
+        const isAborted =
+          Boolean(runOptions?.signal?.aborted) ||
+          (err instanceof Error && err.name === "AbortError");
+        const errEvent: WorkerStepEvent = {
+          step: 1,
+          timestamp: now,
+          kind: "error",
+          text: message,
+          isError: true,
+          durationMs: Date.now() - taskStart,
+        };
+        const errorRun: WorkerRunResult = {
+          runId: generateRunId(),
+          sessionId: redactSecretText(spec.sessionId || generateSessionId(), secrets),
+          model: spec.model,
+          modelId: profile?.modelId ?? spec.model,
+          protocol: profile?.protocol ?? "openai",
+          engine: profile?.engine ?? "agent",
+          cwd: path.resolve(spec.cwd),
+          task: spec.task,
+          plan: spec.plan,
+          label: spec.label,
+          policy: spec.policy ?? profile?.toolPolicy ?? "workspace-write",
+          status: isAborted ? "aborted" : "error",
           summary: message,
           error: message,
           filesChanged: [],
           commandsRun: [],
-          steps: [
-            {
-              step: 1,
-              timestamp: now,
-              kind: "error",
-              text: message,
-              isError: true,
-              durationMs: Date.now() - taskStart,
-            },
-          ],
+          steps: [errEvent],
           totalSteps: 1,
           usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
           startedAt: new Date(taskStart).toISOString(),
           completedAt: now,
           durationMs: Date.now() - taskStart,
         };
+        await saveRun(dataDir, errorRun, secrets).catch(() => undefined);
+        results[idx] = errorRun;
+        completedCount++;
+        runOptions?.onProgress?.({
+          completed: completedCount,
+          total,
+          taskIndex: idx,
+          label,
+          event: errEvent,
+        });
       }
     }
   }
@@ -577,13 +712,25 @@ export async function askModel(
         options.signal,
       );
 
+      const usageWithCost: TokenUsage | undefined = res.usage
+        ? {
+            ...res.usage,
+            ...(() => {
+              const cost =
+                res.usage.estimatedCostUsd ??
+                estimateTokenCostUsd(res.usage, profile.pricing);
+              return cost !== undefined ? { estimatedCostUsd: cost } : {};
+            })(),
+          }
+        : undefined;
+
       return {
         model: profile.name,
         modelId: res.model || profile.modelId,
         protocol: profile.protocol,
         text: redactSecretText(res.text || "", secrets),
         reasoning: res.reasoning ? redactSecretText(res.reasoning, secrets) : undefined,
-        usage: res.usage,
+        usage: usageWithCost,
         latencyMs: res.latencyMs ?? Date.now() - startMs,
       };
     } catch (err: unknown) {
@@ -668,6 +815,18 @@ export async function runSystemOneDecision(
       secrets,
     );
 
+    const decisionUsage: TokenUsage = res.usage
+      ? {
+          ...res.usage,
+          ...(() => {
+            const cost =
+              res.usage.estimatedCostUsd ??
+              estimateTokenCostUsd(res.usage, profile.pricing);
+            return cost !== undefined ? { estimatedCostUsd: cost } : {};
+          })(),
+        }
+      : { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+
     const runRecord: WorkerRunResult = {
       runId,
       sessionId,
@@ -688,12 +847,12 @@ export async function runSystemOneDecision(
           timestamp: completedAt,
           kind: "assistant",
           text: summaryText,
-          usage: res.usage,
+          usage: res.usage ? decisionUsage : undefined,
           durationMs,
         },
       ],
       totalSteps: 1,
-      usage: res.usage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      usage: decisionUsage,
       startedAt,
       completedAt,
       durationMs,
@@ -703,6 +862,7 @@ export async function runSystemOneDecision(
 
     return {
       ...res,
+      usage: res.usage ? decisionUsage : undefined,
       answers: res.answers.map((ans) =>
         ans.rationale
           ? { ...ans, rationale: redactSecretText(ans.rationale, secrets) }

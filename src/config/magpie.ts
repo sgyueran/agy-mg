@@ -250,25 +250,59 @@ export function parseMagpieProvidersOutput(stdout: string): MagpieProviderEntry[
 export interface DetectMagpieOptions {
   binaryPath?: string;
   timeoutMs?: number;
+  forceRefresh?: boolean;
+}
+
+const MAGPIE_CACHE_TTL_MS = 30_000;
+const magpieStatusCache = new Map<
+  string,
+  { status: MagpieStatus; fetchedAt: number }
+>();
+
+export function clearMagpieDetectionCache(): void {
+  magpieStatusCache.clear();
+}
+
+function cloneMagpieStatus(status: MagpieStatus): MagpieStatus {
+  return {
+    ...status,
+    models: status.models.map((m) => ({
+      ...m,
+      ...(m.efforts ? { efforts: [...m.efforts] } : {}),
+    })),
+    providers: status.providers.map((p) => ({ ...p })),
+  };
 }
 
 /**
  * Safely detects local `magpie` CLI and gateway state without throwing.
+ * Caches results for 30s unless `forceRefresh: true` is passed.
  */
 export async function detectMagpie(
   options: DetectMagpieOptions = {},
 ): Promise<MagpieStatus> {
+  const cacheKey = options.binaryPath?.trim() || "__default__";
+  if (!options.forceRefresh) {
+    const cached = magpieStatusCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < MAGPIE_CACHE_TTL_MS) {
+      return cloneMagpieStatus(cached.status);
+    }
+  }
+
   const timeoutMs = options.timeoutMs ?? 4000;
+  let result: MagpieStatus;
   try {
     const found = await resolveMagpieBinary(options.binaryPath, timeoutMs);
     if (!found.binary) {
-      return {
+      result = {
         installed: false,
         running: false,
         gatewayUrl: DEFAULT_MAGPIE_GATEWAY_URL,
         models: [],
         providers: [],
       };
+      magpieStatusCache.set(cacheKey, { status: result, fetchedAt: Date.now() });
+      return cloneMagpieStatus(result);
     }
 
     const [healthRes, modelsRes, providersRes, groupsRes] = await Promise.all([
@@ -294,7 +328,7 @@ export async function detectMagpie(
       };
     });
 
-    return {
+    result = {
       installed: true,
       running: healthRes.ok,
       binaryPath: found.binary,
@@ -307,7 +341,7 @@ export async function detectMagpie(
         : (healthRes.stderr || healthRes.error || "Magpie gateway is not running").trim(),
     };
   } catch (err: unknown) {
-    return {
+    result = {
       installed: false,
       running: false,
       gatewayUrl: DEFAULT_MAGPIE_GATEWAY_URL,
@@ -316,6 +350,9 @@ export async function detectMagpie(
       error: err instanceof Error ? err.message : String(err),
     };
   }
+
+  magpieStatusCache.set(cacheKey, { status: result, fetchedAt: Date.now() });
+  return cloneMagpieStatus(result);
 }
 
 function slugifyAlias(input: string): string {
@@ -386,7 +423,13 @@ export function buildMagpieModelProfiles(
       baseUrl: status.gatewayUrl || DEFAULT_MAGPIE_GATEWAY_URL,
       apiKey: "magpie-local",
       modelId: entry.id,
-      supportedThinkingLevels: inferSupportedThinkingLevels(entry.id, "openai"),
+      supportedThinkingLevels: inferSupportedThinkingLevels(
+        entry.id,
+        "openai",
+        entry.efforts && entry.efforts.length > 0
+          ? { reasoning_efforts: entry.efforts }
+          : undefined,
+      ),
       temperature: 0.2,
       maxTokens: 32_768,
       maxSteps: 20,

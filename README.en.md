@@ -98,10 +98,11 @@ Unbound slots automatically fall back along sensible chains (e.g. `tiny -> smol 
 
 - **5 Protocols**: `openai` (`/chat/completions` + `reasoning_content`), `responses` (`/responses`), `anthropic` (`/v1/messages` + Extended Thinking signature round-trip + `ephemeral` prompt caching), `gemini` (`:streamGenerateContent?alt=sse` + `thoughtSignature`), and `system_one` (`/v1/systemone` & `/v1/decisions` typed decisions & pre-write guardrails).
 - **3 Engines**:
-  - `agent`: Multi-step coding loop (`read_file`, `write_file`, `edit_file`, `delete_file`, `list_dir`, `search_files`, `glob_files`, `run_command`), SSE streaming with per-chunk idle timeout reset, mid-loop OMP fallback, parallel read-only tool turns, long-context compaction, `writablePaths` isolation, multimodal `images`, and disk log rotation.
+  - `agent`: Multi-step coding loop (`read_file`, `read_files`, `write_file`, `edit_file`, `delete_file`, `list_dir`, `search_files`, `glob_files`, `run_command`), SSE streaming with per-chunk idle timeout reset, mid-loop OMP fallback, parallel read-only tool turns, 75%→45% context compaction, cost/token/duration & stuck-loop guardrails, live run cancellation & MCP progress notifications, `writablePaths` isolation, multimodal `images`, and disk log rotation.
   - `direct`: Fast single-turn prompt / vision / decision call.
   - `cli`: External CLI bridge (`claude`, `codex`, `opencode`, custom).
-- **Security**: `${ENV_VAR}` secrets are expanded only in memory; all tool outputs, UI state, logs, and errors redact credentials; workspace confinement blocks path traversal and destructive commands.
+- **Diagnostics & Telemetry**: Built-in `agy-mg doctor` environment self-check and `agy-mg usage [--days N]` token/cache/cost dashboard (also available directly in the sidebar panel).
+- **Security**: `${ENV_VAR}` secrets are expanded only in memory; all tool outputs, UI state, logs, and errors redact credentials; `run_command` scrubs sensitive env vars; workspace confinement blocks symlink escapes, path traversal, and destructive commands.
 
 </details>
 

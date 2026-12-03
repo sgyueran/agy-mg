@@ -6,12 +6,28 @@ import type { ToolPolicy, UnifiedToolDef } from "../types.js";
 export const DEFAULT_MAX_TOOL_OUTPUT_CHARS = 16_000;
 const READ_FILE_MAX_LINES = 400;
 const READ_FILE_MAX_BYTES = 32_768;
+const READ_FILES_MAX_BATCH = 8;
+const READ_FILES_DEFAULT_MAX_LINES = 200;
 const MAX_READ_BYTES_FROM_DISK = 4 * 1024 * 1024; // 4 MiB safety cap
 const SEARCH_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const LIST_DIR_MAX_ENTRIES = 300;
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const MAX_COMMAND_TIMEOUT_MS = 300_000;
 const MAX_COMMAND_CAPTURE_BYTES = 256 * 1024;
+
+const SENSITIVE_SHELL_ENV_RE = /key|token|secret|auth|password|cookie|credential/i;
+
+export function buildSanitizedShellEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    if (SENSITIVE_SHELL_ENV_RE.test(key)) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
 
 const DEFAULT_SKIP_DIRS = new Set(["node_modules", ".git", ".hg", ".svn"]);
 
@@ -67,6 +83,26 @@ const READ_ONLY_TOOL_DEFS: UnifiedToolDef[] = [
         },
       },
       required: ["path"],
+    },
+  },
+  {
+    name: "read_files",
+    description:
+      "Batch-read up to 8 text files concurrently with 1-based line numbers. Useful for inspecting multiple related files in one turn.",
+    parameters: {
+      type: "object",
+      properties: {
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "Array of workspace-relative file paths to read (up to 8 files).",
+        },
+        max_lines_per_file: {
+          type: "integer",
+          description: "Maximum number of lines to read from line 1 per file (default 200, max 400).",
+        },
+      },
+      required: ["paths"],
     },
   },
   {
@@ -227,9 +263,20 @@ const MUTATING_TOOL_DEFS: UnifiedToolDef[] = [
   },
 ];
 
-export function getWorkerToolDefs(policy: ToolPolicy): UnifiedToolDef[] {
+export function getWorkerToolDefs(
+  policy: ToolPolicy,
+  options?: { writablePaths?: string[] },
+): UnifiedToolDef[] {
   if (policy === "read-only") {
     return [...READ_ONLY_TOOL_DEFS];
+  }
+  const hasWritableScope =
+    Boolean(options?.writablePaths?.some((p) => p.trim().length > 0)) && policy !== "full";
+  if (hasWritableScope) {
+    return [
+      ...READ_ONLY_TOOL_DEFS,
+      ...MUTATING_TOOL_DEFS.filter((t) => t.name !== "run_command"),
+    ];
   }
   return [...READ_ONLY_TOOL_DEFS, ...MUTATING_TOOL_DEFS];
 }
@@ -298,11 +345,17 @@ async function resolveRealWithNonExistentTail(targetPath: string): Promise<strin
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== "ENOENT" && code !== "ENOTDIR") {
-        return path.resolve(targetPath);
+        throw new Error(
+          `Access denied: unable to verify real path for "${targetPath}" (${code ?? "unknown error"}): ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
       }
       const parent = path.dirname(cursor);
       if (parent === cursor) {
-        return path.resolve(targetPath);
+        throw new Error(
+          `Access denied: unable to resolve real path root for "${targetPath}" (${code ?? "ENOENT"}).`,
+        );
       }
       missingSegments.push(path.basename(cursor));
       cursor = parent;
@@ -325,7 +378,7 @@ export async function resolveWorkspacePath(
         `Access denied: path "${inputPath}" escapes workspace directory "${baseCwd}" under "${policy}" policy.`,
       );
     }
-    const realRoot = await fs.realpath(baseCwd).catch(() => baseCwd);
+    const realRoot = await resolveRealWithNonExistentTail(baseCwd);
     const realTarget = await resolveRealWithNonExistentTail(fullPath);
     if (!isPathInsideRoot(realRoot, realTarget)) {
       throw new Error(
@@ -417,6 +470,31 @@ function globToRegExp(glob: string): RegExp {
       regexStr += "[^/]";
       i++;
       continue;
+    }
+    if (ch === "[") {
+      let j = i + 1;
+      let negated = false;
+      if (j < normalized.length && (normalized[j] === "!" || normalized[j] === "^")) {
+        negated = true;
+        j++;
+      }
+      if (j < normalized.length && normalized[j] === "]") {
+        j++;
+      }
+      while (j < normalized.length && normalized[j] !== "]") {
+        j++;
+      }
+      if (j < normalized.length && normalized[j] === "]") {
+        const rawClass = normalized.slice(i + 1 + (negated ? 1 : 0), j);
+        const escapedClass = rawClass.replace(/[\\[\]]/g, "\\$&");
+        if (negated) {
+          regexStr += `[^/${escapedClass}]`;
+        } else {
+          regexStr += `(?!\\/)[${escapedClass}]`;
+        }
+        i = j + 1;
+        continue;
+      }
     }
     if (ch === "{") {
       const closeIdx = normalized.indexOf("}", i + 1);
@@ -519,6 +597,7 @@ export async function runShellCommand(
 
     const child = spawn(shellExe, shellArgs, {
       cwd,
+      env: buildSanitizedShellEnv(),
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       windowsVerbatimArguments: isWin,
@@ -719,22 +798,24 @@ function normalizeScopePath(p: string): string {
   return p.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
 }
 
-function isWritePathAllowed(
+export function isWritePathAllowed(
   displayPath: string,
   writablePaths: string[] | undefined,
 ): boolean {
   if (!writablePaths || writablePaths.length === 0) return true;
   const normalizedTarget = normalizeScopePath(displayPath);
+  const isWin = process.platform === "win32";
+  const targetCmp = isWin ? normalizedTarget.toLowerCase() : normalizedTarget;
   for (const rawRule of writablePaths) {
     const rule = normalizeScopePath(rawRule);
     if (!rule || rule === ".") return true;
-    if (/[*?[\]]/.test(rule)) {
+    if (/[*?[\]{}]/.test(rule)) {
       if (globToRegExp(rule).test(normalizedTarget)) return true;
-    } else if (
-      normalizedTarget === rule ||
-      normalizedTarget.startsWith(`${rule}/`)
-    ) {
-      return true;
+    } else {
+      const ruleCmp = isWin ? rule.toLowerCase() : rule;
+      if (targetCmp === ruleCmp || targetCmp.startsWith(`${ruleCmp}/`)) {
+        return true;
+      }
     }
   }
   return false;
@@ -837,6 +918,67 @@ export function createWorkerToolRuntime(
     return {
       output: `File: ${displayPath}\n${notes.join(" ")}\n${outLines.join("\n")}`,
       isError: false,
+    };
+  }
+
+  async function handleReadFiles(args: Record<string, unknown>): Promise<ToolExecutionResult> {
+    if (!Array.isArray(args.paths) || args.paths.length === 0) {
+      return {
+        output: "Error: 'paths' must be a non-empty array of file paths for read_files.",
+        isError: true,
+      };
+    }
+
+    const rawPaths = args.paths
+      .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+      .map((p) => p.trim());
+    if (rawPaths.length === 0) {
+      return {
+        output: "Error: 'paths' must contain at least one non-empty file path string for read_files.",
+        isError: true,
+      };
+    }
+
+    const capped = rawPaths.length > READ_FILES_MAX_BATCH;
+    const selectedPaths = rawPaths.slice(0, READ_FILES_MAX_BATCH);
+    const rawMaxLines =
+      typeof args.max_lines_per_file === "number" && Number.isFinite(args.max_lines_per_file)
+        ? Math.floor(args.max_lines_per_file)
+        : READ_FILES_DEFAULT_MAX_LINES;
+    const maxLinesPerFile = Math.max(1, Math.min(rawMaxLines, READ_FILE_MAX_LINES));
+
+    const results = await Promise.all(
+      selectedPaths.map(async (rawPath): Promise<ToolExecutionResult> => {
+        try {
+          return await handleReadFile({
+            path: rawPath,
+            start_line: 1,
+            end_line: maxLinesPerFile,
+          });
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : String(err);
+          return {
+            output: `File: ${rawPath}\nError: ${message}`,
+            isError: true,
+          };
+        }
+      }),
+    );
+
+    const sections: string[] = [];
+    if (capped) {
+      sections.push(
+        `[Note: read_files processes at most ${READ_FILES_MAX_BATCH} files per call; truncated from ${rawPaths.length} to ${READ_FILES_MAX_BATCH}.]`,
+      );
+    }
+    for (const res of results) {
+      sections.push(res.output);
+    }
+
+    const allErrored = results.every((r) => r.isError);
+    return {
+      output: sections.join("\n\n---\n\n"),
+      isError: allErrored,
     };
   }
 
@@ -1124,6 +1266,12 @@ export function createWorkerToolRuntime(
         isError: true,
       };
     }
+    if (writablePaths && writablePaths.length > 0 && policy !== "full") {
+      return {
+        output: `Error: run_command is disabled when writablePaths write isolation is active (${writablePaths.join(", ")}). Use policy "full" if unrestricted shell execution is explicitly required.`,
+        isError: true,
+      };
+    }
     const command = typeof args.command === "string" ? args.command.trim() : "";
     if (!command) {
       return { output: "Error: 'command' is required for run_command.", isError: true };
@@ -1252,7 +1400,7 @@ export function createWorkerToolRuntime(
     cwd: resolvedCwd,
     policy,
     getToolDefs() {
-      return getWorkerToolDefs(policy);
+      return getWorkerToolDefs(policy, { writablePaths });
     },
     resolvePath,
     async execute(
@@ -1264,6 +1412,8 @@ export function createWorkerToolRuntime(
         switch (toolName) {
           case "read_file":
             return await handleReadFile(args);
+          case "read_files":
+            return await handleReadFiles(args);
           case "write_file":
             return await handleWriteFile(args);
           case "edit_file":

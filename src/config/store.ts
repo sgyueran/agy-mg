@@ -269,8 +269,13 @@ function normalizeConfig(raw: unknown): AgyMgConfig {
     )) {
       const roleKey = role.trim();
       if (roleKey && typeof target === "string") {
-        const parsedTarget = parseRoleBindingTarget(target);
-        if (parsedTarget.base && (parsedTarget.isNative ? isNativeAntigravityModel(parsedTarget.base) : parsedTarget.base in models)) {
+        const parsedTarget = resolveRoleBindingTarget(target, models);
+        if (
+          parsedTarget.base &&
+          (parsedTarget.isNative
+            ? isNativeAntigravityModel(parsedTarget.base)
+            : parsedTarget.base in models)
+        ) {
           roleBindings[roleKey] = formatRoleBindingTarget(
             parsedTarget.base,
             parsedTarget.thinkingLevel,
@@ -296,70 +301,97 @@ export async function updateSettings(
     roleBindings?: Record<string, string | null>;
   },
 ): Promise<AgyMgConfig> {
-  const config = await loadConfig(dataDir);
-  const nextBindings: Record<string, string> = { ...(config.roleBindings ?? {}) };
-  if (patch.roleBindings) {
-    for (const [role, alias] of Object.entries(patch.roleBindings)) {
-      const roleKey = role.trim();
-      if (!roleKey) continue;
-      if (alias === null || alias.trim() === "") {
-        delete nextBindings[roleKey];
-      } else {
-        const parsedTarget = parseRoleBindingTarget(alias);
-        if (!parsedTarget.base) {
+  const configPath = getConfigPath(dataDir);
+  return withConfigLock(configPath, async () => {
+    const config = await loadConfig(dataDir);
+    const nextBindings: Record<string, string> = { ...(config.roleBindings ?? {}) };
+    if (patch.roleBindings) {
+      for (const [role, alias] of Object.entries(patch.roleBindings)) {
+        const roleKey = role.trim();
+        if (!roleKey) continue;
+        if (alias === null || alias.trim() === "") {
           delete nextBindings[roleKey];
-          continue;
-        }
-        if (parsedTarget.isNative) {
-          if (!isNativeAntigravityModel(parsedTarget.base)) {
-            throw new Error(
-              `Cannot bind role "${roleKey}" to unknown Antigravity native model "${parsedTarget.base}".`,
-            );
+        } else {
+          const parsedTarget = resolveRoleBindingTarget(alias, config.models);
+          if (!parsedTarget.base) {
+            delete nextBindings[roleKey];
+            continue;
           }
-          if (parsedTarget.thinkingLevel) {
-            const spec = NATIVE_ANTIGRAVITY_MODELS.find((m) => m.id === parsedTarget.base);
-            const allowed = spec?.supportedThinking ?? ["low", "medium", "high", "xhigh"];
+          if (parsedTarget.isNative) {
+            if (!isNativeAntigravityModel(parsedTarget.base)) {
+              throw new Error(
+                `Cannot bind role "${roleKey}" to unknown Antigravity native model "${parsedTarget.base}".`,
+              );
+            }
+            if (parsedTarget.thinkingLevel) {
+              const spec = NATIVE_ANTIGRAVITY_MODELS.find((m) => m.id === parsedTarget.base);
+              const allowed = spec?.supportedThinking ?? ["low", "medium", "high", "xhigh"];
+              if (!allowed.includes(parsedTarget.thinkingLevel)) {
+                throw new Error(
+                  `Native model "${spec?.label ?? parsedTarget.base}" only supports thinking levels: ${allowed.join(", ")}.`,
+                );
+              }
+            }
+          } else if (!(parsedTarget.base in config.models)) {
+            throw new Error(
+              `Cannot bind role "${roleKey}" to unknown model alias "${parsedTarget.base}".`,
+            );
+          } else if (parsedTarget.thinkingLevel) {
+            const model = config.models[parsedTarget.base]!;
+            const allowed = getEffectiveSupportedThinkingLevels(model);
+            if (allowed.length === 0) {
+              throw new Error(
+                `Model "${parsedTarget.base}" (${model.modelId}) does not support thinking effort adjustment.`,
+              );
+            }
             if (!allowed.includes(parsedTarget.thinkingLevel)) {
               throw new Error(
-                `Native model "${spec?.label ?? parsedTarget.base}" only supports thinking levels: ${allowed.join(", ")}.`,
+                `Model "${parsedTarget.base}" (${model.modelId}) only supports thinking levels: ${allowed.join(", ")}.`,
               );
             }
           }
-        } else if (!(parsedTarget.base in config.models)) {
-          throw new Error(
-            `Cannot bind role "${roleKey}" to unknown model alias "${parsedTarget.base}".`,
+          nextBindings[roleKey] = formatRoleBindingTarget(
+            parsedTarget.base,
+            parsedTarget.thinkingLevel,
           );
-        } else if (parsedTarget.thinkingLevel) {
-          const model = config.models[parsedTarget.base]!;
-          const allowed = getEffectiveSupportedThinkingLevels(model);
-          if (allowed.length === 0) {
-            throw new Error(
-              `Model "${parsedTarget.base}" (${model.modelId}) does not support thinking effort adjustment.`,
-            );
-          }
-          if (!allowed.includes(parsedTarget.thinkingLevel)) {
-            throw new Error(
-              `Model "${parsedTarget.base}" (${model.modelId}) only supports thinking levels: ${allowed.join(", ")}.`,
-            );
-          }
         }
-        nextBindings[roleKey] = formatRoleBindingTarget(
-          parsedTarget.base,
-          parsedTarget.thinkingLevel,
-        );
       }
     }
-  }
-  const next: AgyMgConfig = {
-    ...config,
-    ...(patch.enhanceNativeSwarm !== undefined
-      ? { enhanceNativeSwarm: Boolean(patch.enhanceNativeSwarm) }
-      : {}),
-    roleBindings: nextBindings,
-  };
-  await saveConfig(next, dataDir);
+    const next: AgyMgConfig = {
+      ...config,
+      ...(patch.enhanceNativeSwarm !== undefined
+        ? { enhanceNativeSwarm: Boolean(patch.enhanceNativeSwarm) }
+        : {}),
+      roleBindings: nextBindings,
+    };
+    await saveConfigUnlocked(next, dataDir);
+    return next;
+  });
+}
+
+const configWriteQueues = new Map<string, Promise<unknown>>();
+
+function withConfigLock<T>(configPath: string, fn: () => Promise<T>): Promise<T> {
+  const key = process.platform === "win32" ? configPath.toLowerCase() : configPath;
+  const prev = configWriteQueues.get(key) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const tail = next.then(
+    () => {
+      if (configWriteQueues.get(key) === tail) {
+        configWriteQueues.delete(key);
+      }
+    },
+    () => {
+      if (configWriteQueues.get(key) === tail) {
+        configWriteQueues.delete(key);
+      }
+    },
+  );
+  configWriteQueues.set(key, tail);
   return next;
 }
+
+const RENAME_RETRY_BACKOFF_MS = [25, 60, 120] as const;
 
 export async function loadConfig(dataDir?: string): Promise<AgyMgConfig> {
   const configPath = getConfigPath(dataDir);
@@ -385,22 +417,32 @@ async function atomicWriteFile(filePath: string, content: string): Promise<void>
   const suffix = `${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
   const tmpPath = `${filePath}.${suffix}`;
   await fs.writeFile(tmpPath, content, { encoding: "utf8", mode: 0o600 });
-  try {
-    await fs.rename(tmpPath, filePath);
-  } catch (err: unknown) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "EPERM" || code === "EEXIST" || code === "EACCES") {
-      // Windows fallback when destination is briefly locked or rename cannot overwrite
-      await fs.copyFile(tmpPath, filePath);
-      await fs.unlink(tmpPath).catch(() => undefined);
-    } else {
+
+  for (let attempt = 0; attempt <= RENAME_RETRY_BACKOFF_MS.length; attempt++) {
+    try {
+      await fs.rename(tmpPath, filePath);
+      return;
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EPERM" || code === "EEXIST" || code === "EACCES") {
+        if (attempt < RENAME_RETRY_BACKOFF_MS.length) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, RENAME_RETRY_BACKOFF_MS[attempt]),
+          );
+          continue;
+        }
+        // Windows fallback when destination stays locked or rename cannot overwrite
+        await fs.copyFile(tmpPath, filePath);
+        await fs.unlink(tmpPath).catch(() => undefined);
+        return;
+      }
       await fs.unlink(tmpPath).catch(() => undefined);
       throw err;
     }
   }
 }
 
-export async function saveConfig(
+async function saveConfigUnlocked(
   config: AgyMgConfig,
   dataDir?: string,
 ): Promise<string> {
@@ -409,6 +451,14 @@ export async function saveConfig(
   const serialized = `${JSON.stringify(normalized, null, 2)}\n`;
   await atomicWriteFile(configPath, serialized);
   return configPath;
+}
+
+export async function saveConfig(
+  config: AgyMgConfig,
+  dataDir?: string,
+): Promise<string> {
+  const configPath = getConfigPath(dataDir);
+  return withConfigLock(configPath, () => saveConfigUnlocked(config, dataDir));
 }
 
 export const MODEL_ROLE_IDS = [
@@ -740,6 +790,21 @@ export function parseRoleBindingTarget(raw: string): ParsedRoleBindingTarget {
   };
 }
 
+function resolveRoleBindingTarget(
+  raw: string,
+  models: Record<string, ModelProfile>,
+): ParsedRoleBindingTarget {
+  const trimmed = raw.trim();
+  if (trimmed && !trimmed.startsWith("native:") && trimmed in models) {
+    return {
+      raw: trimmed,
+      base: trimmed,
+      isNative: false,
+    };
+  }
+  return parseRoleBindingTarget(raw);
+}
+
 export function formatRoleBindingTarget(
   base: string,
   thinkingLevel?: ReasoningEffort | string,
@@ -916,7 +981,7 @@ function getExplicitRoleBinding(
 ): { profile: ModelProfile; via: string; thinkingLevel?: ReasoningEffort } | undefined {
   const boundRaw = config.roleBindings?.[role];
   if (boundRaw) {
-    const parsedTarget = parseRoleBindingTarget(boundRaw);
+    const parsedTarget = resolveRoleBindingTarget(boundRaw, config.models);
     if (!parsedTarget.isNative && config.models[parsedTarget.base]) {
       return {
         profile: config.models[parsedTarget.base],
@@ -945,6 +1010,7 @@ export function resolveRoleChain(
   config: AgyMgConfig,
   selector?: string,
 ): ResolvedRoleCandidate[] {
+  const rawTrimmed = (selector ?? "").trim();
   const parsed = parseRoleSelector(selector);
   const results: ResolvedRoleCandidate[] = [];
   const seenAliases = new Set<string>();
@@ -953,16 +1019,33 @@ export function resolveRoleChain(
     profile: ModelProfile | undefined,
     via: string,
     bindingThinking?: ReasoningEffort,
+    explicitEffortOverride?: ReasoningEffort,
   ): void => {
     if (!profile || seenAliases.has(profile.name)) return;
     seenAliases.add(profile.name);
-    const effectiveEffort = parsed.reasoningEffort ?? bindingThinking;
+    const effectiveEffort =
+      explicitEffortOverride !== undefined
+        ? explicitEffortOverride
+        : parsed.reasoningEffort ?? bindingThinking;
     results.push({
       profile: applyReasoningOverride(profile, effectiveEffort),
       resolvedVia: via,
       reasoningEffort: effectiveEffort,
     });
   };
+
+  // 0. Exact literal alias match BEFORE stripping `:effort` suffix (e.g. alias "ollama:low")
+  if (rawTrimmed && !rawTrimmed.startsWith("@") && !rawTrimmed.toLowerCase().startsWith("pi/") && config.models[rawTrimmed]) {
+    const exactProfile = config.models[rawTrimmed]!;
+    seenAliases.add(exactProfile.name);
+    results.push({
+      profile: exactProfile,
+      resolvedVia: `alias:${rawTrimmed}`,
+    });
+    if (!MODEL_ROLE_SET.has(rawTrimmed.toLowerCase())) {
+      return results;
+    }
+  }
 
   // 1. Direct literal alias match (unless prefixed explicitly with `@`/`pi/` and not a direct key)
   if (!parsed.explicitRolePrefix && config.models[parsed.base]) {
@@ -977,7 +1060,7 @@ export function resolveRoleChain(
   if (!parsed.role) {
     const customBoundRaw = config.roleBindings?.[parsed.base];
     if (customBoundRaw) {
-      const parsedTarget = parseRoleBindingTarget(customBoundRaw);
+      const parsedTarget = resolveRoleBindingTarget(customBoundRaw, config.models);
       if (!parsedTarget.isNative && config.models[parsedTarget.base]) {
         pushCandidate(
           config.models[parsedTarget.base],
@@ -1092,111 +1175,121 @@ export async function upsertModel(
   options: UpsertModelOptions = {},
 ): Promise<{ config: AgyMgConfig; profile: ModelProfile }> {
   validateModelAlias(profile.name);
-  const config = await loadConfig(dataDir);
-  const nextName = profile.name.trim();
-  const renameFrom = options.renameFrom?.trim();
-  const isRename = Boolean(renameFrom && renameFrom !== nextName);
+  const configPath = getConfigPath(dataDir);
+  return withConfigLock(configPath, async () => {
+    const config = await loadConfig(dataDir);
+    const nextName = profile.name.trim();
+    const renameFrom = options.renameFrom?.trim();
+    const isRename = Boolean(renameFrom && renameFrom !== nextName);
 
-  if (isRename && nextName in config.models) {
-    throw new Error(`Model alias "${nextName}" already exists. Choose a different alias.`);
-  }
-
-  const existing = isRename && renameFrom ? config.models[renameFrom] : config.models[nextName];
-
-  const nextProfile: ModelProfile = {
-    ...profile,
-    name: nextName,
-    baseUrl: (profile.baseUrl ?? "").trim(),
-    modelId: (profile.modelId ?? "").trim(),
-    supportedThinkingLevels:
-      profile.supportedThinkingLevels !== undefined
-        ? sanitizeThinkingLevels(profile.supportedThinkingLevels) ?? []
-        : inferSupportedThinkingLevels(
-            (profile.modelId ?? "").trim(),
-            profile.protocol,
-          ),
-  };
-
-  const shouldPreserveSecret = options.preserveSecretIfEmpty ?? false;
-  if (
-    existing?.apiKey &&
-    (isMaskedPlaceholder(nextProfile.apiKey) ||
-      (shouldPreserveSecret &&
-        (!nextProfile.apiKey || nextProfile.apiKey.trim().length === 0)))
-  ) {
-    nextProfile.apiKey = existing.apiKey;
-  }
-
-  if (nextProfile.headers && existing?.headers) {
-    nextProfile.headers = preserveMaskedRecordValues(
-      nextProfile.headers,
-      existing.headers,
-      SENSITIVE_HEADER_KEY_RE,
-      shouldPreserveSecret,
-      true,
-    );
-  }
-
-  if (nextProfile.cliBridge?.env && existing?.cliBridge?.env) {
-    nextProfile.cliBridge = {
-      ...nextProfile.cliBridge,
-      env: preserveMaskedRecordValues(
-        nextProfile.cliBridge.env,
-        existing.cliBridge.env,
-        SENSITIVE_ENV_KEY_RE,
-        shouldPreserveSecret,
-        false,
-      ),
-    };
-  }
-
-  config.models[nextProfile.name] = nextProfile;
-  if (isRename && renameFrom && renameFrom in config.models) {
-    delete config.models[renameFrom];
-    if (config.defaultModel === renameFrom) {
-      config.defaultModel = nextProfile.name;
+    if (isRename && nextName in config.models) {
+      throw new Error(`Model alias "${nextName}" already exists. Choose a different alias.`);
     }
-    if (config.roleBindings) {
-      for (const [role, target] of Object.entries(config.roleBindings)) {
-        const parsedTarget = parseRoleBindingTarget(target);
-        if (!parsedTarget.isNative && parsedTarget.base === renameFrom) {
-          config.roleBindings[role] = formatRoleBindingTarget(
-            nextProfile.name,
-            parsedTarget.thinkingLevel,
-          );
+
+    const existing = isRename && renameFrom ? config.models[renameFrom] : config.models[nextName];
+    const nextModelId = (profile.modelId ?? "").trim();
+    const sameModelAndProtocol =
+      Boolean(existing) &&
+      existing!.modelId === nextModelId &&
+      existing!.protocol === profile.protocol;
+
+    const nextProfile: ModelProfile = {
+      ...profile,
+      name: nextName,
+      baseUrl: (profile.baseUrl ?? "").trim(),
+      modelId: nextModelId,
+      supportedThinkingLevels:
+        profile.supportedThinkingLevels !== undefined
+          ? sanitizeThinkingLevels(profile.supportedThinkingLevels) ?? []
+          : sameModelAndProtocol && existing?.supportedThinkingLevels !== undefined
+            ? sanitizeThinkingLevels(existing.supportedThinkingLevels) ?? []
+            : inferSupportedThinkingLevels(nextModelId, profile.protocol),
+    };
+
+    const shouldPreserveSecret = options.preserveSecretIfEmpty ?? false;
+    if (
+      existing?.apiKey &&
+      (isMaskedPlaceholder(nextProfile.apiKey) ||
+        (shouldPreserveSecret &&
+          (!nextProfile.apiKey || nextProfile.apiKey.trim().length === 0)))
+    ) {
+      nextProfile.apiKey = existing.apiKey;
+    }
+
+    if (nextProfile.headers && existing?.headers) {
+      nextProfile.headers = preserveMaskedRecordValues(
+        nextProfile.headers,
+        existing.headers,
+        SENSITIVE_HEADER_KEY_RE,
+        shouldPreserveSecret,
+        true,
+      );
+    }
+
+    if (nextProfile.cliBridge?.env && existing?.cliBridge?.env) {
+      nextProfile.cliBridge = {
+        ...nextProfile.cliBridge,
+        env: preserveMaskedRecordValues(
+          nextProfile.cliBridge.env,
+          existing.cliBridge.env,
+          SENSITIVE_ENV_KEY_RE,
+          shouldPreserveSecret,
+          false,
+        ),
+      };
+    }
+
+    config.models[nextProfile.name] = nextProfile;
+    if (isRename && renameFrom && renameFrom in config.models) {
+      if (config.roleBindings) {
+        for (const [role, target] of Object.entries(config.roleBindings)) {
+          const parsedTarget = resolveRoleBindingTarget(target, config.models);
+          if (!parsedTarget.isNative && parsedTarget.base === renameFrom) {
+            config.roleBindings[role] = formatRoleBindingTarget(
+              nextProfile.name,
+              parsedTarget.thinkingLevel,
+            );
+          }
         }
       }
+      delete config.models[renameFrom];
+      if (config.defaultModel === renameFrom) {
+        config.defaultModel = nextProfile.name;
+      }
     }
-  }
-  if (options.setAsDefault || (!config.defaultModel && Object.keys(config.models).length === 1)) {
-    config.defaultModel = nextProfile.name;
-  }
+    if (options.setAsDefault || (!config.defaultModel && Object.keys(config.models).length === 1)) {
+      config.defaultModel = nextProfile.name;
+    }
 
-  await saveConfig(config, dataDir);
-  return { config, profile: nextProfile };
+    await saveConfigUnlocked(config, dataDir);
+    return { config, profile: nextProfile };
+  });
 }
 
 export async function deleteModel(
   dataDir: string | undefined,
   name: string,
 ): Promise<{ config: AgyMgConfig; deleted: boolean }> {
-  const config = await loadConfig(dataDir);
-  if (!(name in config.models)) {
-    return { config, deleted: false };
-  }
-  delete config.models[name];
-  if (config.roleBindings) {
-    for (const [role, target] of Object.entries(config.roleBindings)) {
-      const parsedTarget = parseRoleBindingTarget(target);
-      if (!parsedTarget.isNative && parsedTarget.base === name) {
-        delete config.roleBindings[role];
+  const configPath = getConfigPath(dataDir);
+  return withConfigLock(configPath, async () => {
+    const config = await loadConfig(dataDir);
+    if (!(name in config.models)) {
+      return { config, deleted: false };
+    }
+    if (config.roleBindings) {
+      for (const [role, target] of Object.entries(config.roleBindings)) {
+        const parsedTarget = resolveRoleBindingTarget(target, config.models);
+        if (!parsedTarget.isNative && parsedTarget.base === name) {
+          delete config.roleBindings[role];
+        }
       }
     }
-  }
-  if (config.defaultModel === name) {
-    const remaining = Object.keys(config.models);
-    config.defaultModel = remaining.length > 0 ? remaining[0] : undefined;
-  }
-  await saveConfig(config, dataDir);
-  return { config, deleted: true };
+    delete config.models[name];
+    if (config.defaultModel === name) {
+      const remaining = Object.keys(config.models);
+      config.defaultModel = remaining.length > 0 ? remaining[0] : undefined;
+    }
+    await saveConfigUnlocked(config, dataDir);
+    return { config, deleted: true };
+  });
 }

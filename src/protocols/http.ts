@@ -1,6 +1,6 @@
 import { redactSecretText, resolveHeaders } from "../config/store.js";
 
-const RETRYABLE_STATUS_CODES = new Set([429, 502, 503, 504]);
+const RETRYABLE_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504, 529]);
 const SENSITIVE_HEADER_RE =
   /^(authorization|proxy-authorization|x-api-key|x-goog-api-key|api-key|x-auth-token|cookie)$/i;
 const SENSITIVE_QUERY_PARAM_RE =
@@ -13,6 +13,7 @@ export const DEFAULT_MAX_RETRIES = 3;
 export const DEFAULT_BASE_RETRY_DELAY_MS = 200;
 export const DEFAULT_MAX_RETRY_DELAY_MS = 5_000;
 export const MAX_RETRY_AFTER_MS = 10_000;
+export const MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
 
 export interface ProtocolErrorOptions {
   status?: number;
@@ -312,24 +313,32 @@ function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function computeRetryDelayMs(
+export function computeRetryDelayMs(
   attempt: number,
   retryAfterHeader: string | null,
   baseDelayMs: number,
   maxDelayMs: number,
 ): number {
   const retryAfter = parseRetryAfterMs(retryAfterHeader);
-  if (retryAfter !== undefined && retryAfter <= MAX_RETRY_AFTER_MS) {
-    return Math.min(retryAfter, maxDelayMs);
+  if (retryAfter !== undefined) {
+    return Math.max(0, Math.min(retryAfter, MAX_RETRY_AFTER_MS));
   }
-  const exp = baseDelayMs * 2 ** attempt;
-  return Math.min(exp, maxDelayMs);
+  const exp = Math.min(baseDelayMs * 2 ** attempt, maxDelayMs);
+  // Equal jitter in [0.5x, 1.0x] to spread concurrent retries
+  const jitter = 0.5 + Math.random() * 0.5;
+  return Math.round(exp * jitter);
+}
+
+interface AttemptController {
+  signal: AbortSignal;
+  cleanup: () => void;
+  didTimeout: () => boolean;
 }
 
 function createAttemptSignal(
   timeoutMs: number,
   outerSignal?: AbortSignal,
-): { signal: AbortSignal; cleanup: () => void; didTimeout: () => boolean } {
+): AttemptController {
   const controller = new AbortController();
   let timedOut = false;
 
@@ -383,7 +392,13 @@ async function fetchWithRetry(
   url: string,
   body: unknown | undefined,
   options: HttpRequestOptions,
-): Promise<{ response: Response; latencyMs: number; attempts: number }> {
+): Promise<{
+  response: Response;
+  latencyMs: number;
+  attempts: number;
+  attemptCtrl: AttemptController;
+  timeoutMs: number;
+}> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxRetries = Math.max(0, options.maxRetries ?? DEFAULT_MAX_RETRIES);
   const baseRetryDelayMs = options.baseRetryDelayMs ?? DEFAULT_BASE_RETRY_DELAY_MS;
@@ -394,6 +409,23 @@ async function fetchWithRetry(
   const start = Date.now();
 
   let lastError: ProtocolError | undefined;
+
+  const sleepOrAbort = async (delayMs: number): Promise<void> => {
+    try {
+      await sleepWithSignal(delayMs, options.signal);
+    } catch (sleepErr) {
+      if (options.signal?.aborted) {
+        throw new ProtocolError(`${options.provider} request aborted`, {
+          provider: options.provider,
+          retryable: false,
+          code: "ABORTED",
+          cause: sleepErr,
+          secrets,
+        });
+      }
+      throw sleepErr;
+    }
+  };
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (options.signal?.aborted) {
@@ -415,11 +447,14 @@ async function fetchWithRetry(
       });
 
       if (response.ok) {
-        attemptCtrl.cleanup();
+        // Keep attemptCtrl active until the caller finishes reading non-SSE text
+        // or hands off to SSE idle-timeout handling.
         return {
           response,
           latencyMs: Date.now() - start,
           attempts: attempt + 1,
+          attemptCtrl,
+          timeoutMs,
         };
       }
 
@@ -453,7 +488,7 @@ async function fetchWithRetry(
           baseRetryDelayMs,
           maxRetryDelayMs,
         );
-        await sleepWithSignal(delayMs, options.signal);
+        await sleepOrAbort(delayMs);
         continue;
       }
 
@@ -466,7 +501,7 @@ async function fetchWithRetry(
       }
 
       if (attemptCtrl.didTimeout()) {
-        throw new ProtocolError(
+        const timeoutErr = new ProtocolError(
           `${options.provider} request timed out after ${timeoutMs}ms`,
           {
             provider: options.provider,
@@ -476,6 +511,26 @@ async function fetchWithRetry(
             secrets,
           },
         );
+        if (attempt < maxRetries) {
+          lastError = timeoutErr;
+          const timeoutBaseDelay = Math.min(
+            baseRetryDelayMs,
+            Math.max(25, Math.floor(timeoutMs / 2)),
+          );
+          const timeoutMaxDelay = Math.min(
+            maxRetryDelayMs,
+            Math.max(50, timeoutMs),
+          );
+          const delayMs = computeRetryDelayMs(
+            attempt,
+            null,
+            timeoutBaseDelay,
+            timeoutMaxDelay,
+          );
+          await sleepOrAbort(delayMs);
+          continue;
+        }
+        throw timeoutErr;
       }
 
       if (options.signal?.aborted) {
@@ -509,7 +564,7 @@ async function fetchWithRetry(
           baseRetryDelayMs,
           maxRetryDelayMs,
         );
-        await sleepWithSignal(delayMs, options.signal);
+        await sleepOrAbort(delayMs);
         continue;
       }
 
@@ -527,6 +582,73 @@ async function fetchWithRetry(
   );
 }
 
+async function readResponseTextWithControl(
+  response: Response,
+  attemptCtrl: AttemptController,
+  timeoutMs: number,
+  options: HttpRequestOptions,
+  secrets: string[],
+): Promise<string> {
+  const textPromise = response.text();
+  // Prevent unhandled rejections if the abort race settles first
+  textPromise.catch(() => undefined);
+
+  const { signal } = attemptCtrl;
+  let onAbort: (() => void) | undefined;
+
+  try {
+    if (signal.aborted) {
+      void response.body?.cancel().catch(() => undefined);
+      throw signal.reason ?? new Error("Request aborted");
+    }
+
+    const abortPromise = new Promise<never>((_, reject) => {
+      onAbort = () => {
+        void response.body?.cancel().catch(() => undefined);
+        reject(signal.reason ?? new Error("Request aborted"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+
+    return await Promise.race([textPromise, abortPromise]);
+  } catch (err) {
+    if (attemptCtrl.didTimeout()) {
+      throw new ProtocolError(
+        `${options.provider} request timed out after ${timeoutMs}ms`,
+        {
+          provider: options.provider,
+          retryable: true,
+          code: "TIMEOUT",
+          cause: err,
+          secrets,
+        },
+      );
+    }
+    if (options.signal?.aborted) {
+      throw new ProtocolError(`${options.provider} request aborted`, {
+        provider: options.provider,
+        retryable: false,
+        code: "ABORTED",
+        cause: err,
+        secrets,
+      });
+    }
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    throw new ProtocolError(`${options.provider} network error: ${rawMsg}`, {
+      provider: options.provider,
+      retryable: isTransientNetworkError(err),
+      code: "NETWORK_ERROR",
+      cause: err,
+      secrets,
+    });
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+    attemptCtrl.cleanup();
+  }
+}
+
 export async function getJson<T = unknown>(
   url: string,
   options: Omit<HttpRequestOptions, "method">,
@@ -535,7 +657,7 @@ export async function getJson<T = unknown>(
 }
 
 /**
- * Executes a JSON HTTP request with timeout, exponential retry on 429/502/503/504,
+ * Executes a JSON HTTP request with timeout, exponential retry on 408/429/500/502/503/504/529,
  * and strict secret redaction on all errors.
  */
 export async function postJson<T = unknown>(
@@ -544,9 +666,16 @@ export async function postJson<T = unknown>(
   options: HttpRequestOptions,
 ): Promise<HttpJsonResult<T>> {
   const secrets = collectSecretValues(options.apiKey, options.headers);
-  const { response, latencyMs, attempts } = await fetchWithRetry(url, body, options);
+  const { response, latencyMs, attempts, attemptCtrl, timeoutMs } =
+    await fetchWithRetry(url, body, options);
 
-  const rawText = await response.text();
+  const rawText = await readResponseTextWithControl(
+    response,
+    attemptCtrl,
+    timeoutMs,
+    options,
+    secrets,
+  );
   if (!rawText.trim()) {
     throw new ProtocolError(`${options.provider} returned an empty response body`, {
       status: response.status,
@@ -587,6 +716,7 @@ export interface ParseSseOptions {
   signal?: AbortSignal;
   provider?: string;
   secrets?: Array<string | undefined>;
+  maxBufferChars?: number;
 }
 
 /**
@@ -600,9 +730,11 @@ export async function* parseSseStream(
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8");
   const idleTimeoutMs = options.idleTimeoutMs ?? 0;
+  const maxBufferChars = options.maxBufferChars ?? MAX_SSE_BUFFER_CHARS;
   const provider = options.provider ?? "sse";
   const secrets = options.secrets ?? [];
   let buffer = "";
+  let streamEnded = false;
 
   const readChunkWithIdleTimeout = async (): Promise<
     ReadableStreamReadResult<Uint8Array>
@@ -622,16 +754,19 @@ export async function* parseSseStream(
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
 
+    const readPromise = reader.read();
+    // Prevent unhandled rejections if timeout/abort rejects first and reader.cancel() later rejects readPromise
+    readPromise.catch(() => undefined);
+
     try {
       const racePromises: Array<Promise<ReadableStreamReadResult<Uint8Array>>> = [
-        reader.read(),
+        readPromise,
       ];
 
       if (idleTimeoutMs > 0) {
         racePromises.push(
           new Promise<never>((_, reject) => {
             timer = setTimeout(() => {
-              void reader.cancel().catch(() => undefined);
               reject(
                 new ProtocolError(
                   `${provider} stream idle timeout after ${idleTimeoutMs}ms`,
@@ -652,7 +787,6 @@ export async function* parseSseStream(
         racePromises.push(
           new Promise<never>((_, reject) => {
             onAbort = () => {
-              void reader.cancel().catch(() => undefined);
               reject(
                 new ProtocolError(`${provider} stream aborted`, {
                   provider,
@@ -706,8 +840,22 @@ export async function* parseSseStream(
   try {
     while (true) {
       const { value, done } = await readChunkWithIdleTimeout();
-      if (done) break;
+      if (done) {
+        streamEnded = true;
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
+      if (buffer.length > maxBufferChars) {
+        throw new ProtocolError(
+          `${provider} SSE stream buffer exceeded maximum limit (${maxBufferChars} chars)`,
+          {
+            provider,
+            retryable: false,
+            code: "STREAM_BUFFER_OVERFLOW",
+            secrets,
+          },
+        );
+      }
 
       let sepMatch: RegExpExecArray | null;
       const sepRe = /\r?\n\r?\n/;
@@ -720,12 +868,30 @@ export async function* parseSseStream(
     }
 
     buffer += decoder.decode();
+    if (buffer.length > maxBufferChars) {
+      throw new ProtocolError(
+        `${provider} SSE stream buffer exceeded maximum limit (${maxBufferChars} chars)`,
+        {
+          provider,
+          retryable: false,
+          code: "STREAM_BUFFER_OVERFLOW",
+          secrets,
+        },
+      );
+    }
     if (buffer.trim()) {
       const parsed = flushBlock(buffer);
       if (parsed) yield parsed;
     }
   } finally {
-    reader.releaseLock();
+    if (!streamEnded) {
+      await reader.cancel().catch(() => undefined);
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if lock was already released
+    }
   }
 }
 
@@ -745,10 +911,12 @@ export async function* postSse(
     options.headers,
   );
   const secrets = collectSecretValues(options.apiKey, headers);
-  const { response } = await fetchWithRetry(url, body, {
+  const { response, attemptCtrl } = await fetchWithRetry(url, body, {
     ...options,
     headers,
   });
+  // Hand off timeout/abort control to parseSseStream (per-chunk idle timeout + outer signal)
+  attemptCtrl.cleanup();
 
   if (!response.body) {
     throw new ProtocolError(`${options.provider} SSE response had no body stream`, {
@@ -786,13 +954,16 @@ export async function postJsonOrSse<T = unknown>(
     options.headers,
   );
   const secrets = collectSecretValues(options.apiKey, headers);
-  const { response, latencyMs, attempts } = await fetchWithRetry(url, body, {
-    ...options,
-    headers,
-  });
+  const { response, latencyMs, attempts, attemptCtrl, timeoutMs } =
+    await fetchWithRetry(url, body, {
+      ...options,
+      headers,
+    });
 
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
   if (contentType.includes("text/event-stream") && response.body) {
+    // Hand off timeout/abort control to parseSseStream (per-chunk idle timeout + outer signal)
+    attemptCtrl.cleanup();
     return {
       mode: "sse",
       stream: parseSseStream(response.body, {
@@ -808,7 +979,13 @@ export async function postJsonOrSse<T = unknown>(
     };
   }
 
-  const rawText = await response.text();
+  const rawText = await readResponseTextWithControl(
+    response,
+    attemptCtrl,
+    timeoutMs,
+    options,
+    secrets,
+  );
   if (!rawText.trim()) {
     throw new ProtocolError(`${options.provider} returned an empty response body`, {
       status: response.status,

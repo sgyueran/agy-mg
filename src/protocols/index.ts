@@ -1,6 +1,10 @@
+import { constants as fsConstants } from "node:fs";
+import fs from "node:fs/promises";
+import path from "node:path";
 import { inferSupportedThinkingLevels } from "../config/store.js";
 import type {
   FetchRemoteModelsResult,
+  ModelPricing,
   ModelProfile,
   ModelTestResult,
   ProtocolType,
@@ -82,6 +86,56 @@ export async function invokeModel(
   }
 }
 
+async function resolveExecutableOnPath(command: string): Promise<string | undefined> {
+  const trimmed = command.trim();
+  if (!trimmed) return undefined;
+
+  const isExecutableFile = async (candidate: string): Promise<boolean> => {
+    try {
+      const st = await fs.stat(candidate);
+      if (!st.isFile()) return false;
+      if (process.platform !== "win32") {
+        await fs.access(candidate, fsConstants.X_OK);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const pathext =
+    process.platform === "win32"
+      ? (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD")
+          .split(";")
+          .map((ext) => ext.trim())
+          .filter(Boolean)
+      : [""];
+
+  const expandCandidates = (base: string): string[] => {
+    if (process.platform !== "win32") return [base];
+    const lower = base.toLowerCase();
+    const hasExt = pathext.some((ext) => lower.endsWith(ext.toLowerCase()));
+    return hasExt ? [base] : [base, ...pathext.map((ext) => `${base}${ext}`)];
+  };
+
+  if (trimmed.includes("/") || trimmed.includes("\\") || path.isAbsolute(trimmed)) {
+    const resolved = path.resolve(trimmed);
+    for (const candidate of expandCandidates(resolved)) {
+      if (await isExecutableFile(candidate)) return candidate;
+    }
+    return undefined;
+  }
+
+  const pathEnv = process.env.PATH ?? process.env.Path ?? "";
+  for (const dir of pathEnv.split(path.delimiter).filter(Boolean)) {
+    const base = path.join(dir, trimmed);
+    for (const candidate of expandCandidates(base)) {
+      if (await isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Runs a minimal live connectivity probe against any configured model profile.
  * Never leaks secrets in returned messages or errors.
@@ -95,7 +149,6 @@ export async function testModelConnection(
 
   if (profile.engine === "cli") {
     const command = profile.cliBridge?.command?.trim();
-    const latencyMs = Date.now() - start;
     if (!command) {
       return {
         ok: false,
@@ -103,9 +156,23 @@ export async function testModelConnection(
         modelId: profile.modelId,
         protocol: profile.protocol,
         engine: profile.engine,
-        latencyMs,
+        latencyMs: Date.now() - start,
         message: "CLI bridge profile is missing cliBridge.command.",
         error: "Missing cliBridge.command",
+      };
+    }
+    const resolvedPath = await resolveExecutableOnPath(command);
+    const latencyMs = Date.now() - start;
+    if (!resolvedPath) {
+      return {
+        ok: false,
+        model: profile.name,
+        modelId: profile.modelId,
+        protocol: profile.protocol,
+        engine: profile.engine,
+        latencyMs,
+        message: `CLI executable "${command}" was not found on PATH or filesystem.`,
+        error: `CLI executable not found: ${command}`,
       };
     }
     return {
@@ -115,7 +182,8 @@ export async function testModelConnection(
       protocol: profile.protocol,
       engine: profile.engine,
       latencyMs,
-      message: `CLI bridge profile configured for command "${command}" (HTTP probe skipped).`,
+      message: `CLI bridge executable "${command}" resolved at ${resolvedPath} (HTTP probe skipped).`,
+      replyPreview: resolvedPath,
     };
   }
 
@@ -274,10 +342,18 @@ export async function testModelToolCalling(
   }
 
   const probeTimeoutMs = Math.min(profile.timeoutMs ?? 25_000, 25_000);
+  const isReasoningModel =
+    Boolean(
+      profile.reasoningEffort &&
+        profile.reasoningEffort.trim().toLowerCase() !== "none",
+    ) ||
+    /(?:^|\/)(?:o[134](?:[-.]|$)|gpt-5(?:[-.]|$))|deepseek-r1|deepseek-reasoner|\bqwq\b|reasoner|thinking/i.test(
+      profile.modelId.trim(),
+    );
   const probeProfile: ModelProfile = {
     ...profile,
     systemPrompt: undefined,
-    temperature: 0,
+    temperature: isReasoningModel ? undefined : 0,
     reasoningEffort: undefined,
     maxTokens: Math.max(profile.maxTokens ?? 256, 256),
   };
@@ -375,6 +451,28 @@ export interface FetchRemoteModelsOptions {
   signal?: AbortSignal;
 }
 
+const MAX_CATALOG_PAGES = 5;
+
+function withQueryParam(urlStr: string, key: string, value: string): string {
+  const parsed = new URL(urlStr);
+  parsed.searchParams.set(key, value);
+  return parsed.toString();
+}
+
+function mergeCatalogEntries(pages: RemoteModelEntry[][]): RemoteModelEntry[] {
+  const seen = new Set<string>();
+  const out: RemoteModelEntry[] = [];
+  for (const list of pages) {
+    for (const entry of list) {
+      if (!entry.id || seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      out.push(entry);
+    }
+  }
+  out.sort((a, b) => a.id.localeCompare(b.id));
+  return out;
+}
+
 /**
  * Queries the provider's model catalog endpoint (e.g. GET /v1/models or GET /v1beta/models)
  * so users with any baseUrl + apiKey can browse and pick models without hand-typing IDs.
@@ -399,21 +497,39 @@ export async function fetchRemoteModels(
       if (apiKey?.trim() && !hasHeader(merged, "x-api-key") && !hasHeader(merged, "authorization")) {
         merged["x-api-key"] = apiKey.trim();
       }
-      const res = await getJson<unknown>(endpoint, {
-        provider: "anthropic",
-        headers: merged,
-        apiKey,
-        timeoutMs,
-        maxRetries: 1,
-        signal,
-      });
-      const models = parseRemoteModelCatalog(res.data, "anthropic");
+      const pages: RemoteModelEntry[][] = [];
+      let pageUrl = endpoint;
+      let lastCursor: string | undefined;
+      for (let page = 0; page < MAX_CATALOG_PAGES; page++) {
+        const res = await getJson<unknown>(pageUrl, {
+          provider: "anthropic",
+          headers: merged,
+          apiKey,
+          timeoutMs,
+          maxRetries: 1,
+          signal,
+        });
+        pages.push(parseRemoteModelCatalog(res.data, "anthropic"));
+        const rec =
+          res.data && typeof res.data === "object"
+            ? (res.data as Record<string, unknown>)
+            : undefined;
+        const hasMore = rec?.has_more === true;
+        const nextCursor =
+          typeof rec?.last_id === "string" ? rec.last_id.trim() : "";
+        if (!hasMore || !nextCursor || nextCursor === lastCursor) {
+          break;
+        }
+        lastCursor = nextCursor;
+        pageUrl = withQueryParam(endpoint, "after_id", nextCursor);
+      }
+      const models = mergeCatalogEntries(pages);
       return {
         ok: true,
         protocol,
         endpoint,
         models,
-        latencyMs: res.latencyMs,
+        latencyMs: Date.now() - start,
         message: `从 ${endpoint} 拉取到 ${models.length} 个模型。`,
       };
     }
@@ -428,21 +544,38 @@ export async function fetchRemoteModels(
           merged["x-goog-api-key"] = apiKey.trim();
         }
       }
-      const res = await getJson<unknown>(endpoint, {
-        provider: "gemini",
-        headers: merged,
-        apiKey,
-        timeoutMs,
-        maxRetries: 1,
-        signal,
-      });
-      const models = parseRemoteModelCatalog(res.data, "gemini");
+      const pages: RemoteModelEntry[][] = [];
+      let pageUrl = endpoint;
+      let lastToken: string | undefined;
+      for (let page = 0; page < MAX_CATALOG_PAGES; page++) {
+        const res = await getJson<unknown>(pageUrl, {
+          provider: "gemini",
+          headers: merged,
+          apiKey,
+          timeoutMs,
+          maxRetries: 1,
+          signal,
+        });
+        pages.push(parseRemoteModelCatalog(res.data, "gemini"));
+        const rec =
+          res.data && typeof res.data === "object"
+            ? (res.data as Record<string, unknown>)
+            : undefined;
+        const nextToken =
+          typeof rec?.nextPageToken === "string" ? rec.nextPageToken.trim() : "";
+        if (!nextToken || nextToken === lastToken) {
+          break;
+        }
+        lastToken = nextToken;
+        pageUrl = withQueryParam(endpoint, "pageToken", nextToken);
+      }
+      const models = mergeCatalogEntries(pages);
       return {
         ok: true,
         protocol,
         endpoint,
         models,
-        latencyMs: res.latencyMs,
+        latencyMs: Date.now() - start,
         message: `从 ${endpoint} 拉取到 ${models.length} 个模型。`,
       };
     }
@@ -492,6 +625,168 @@ export async function fetchRemoteModels(
   }
 }
 
+function parsePositiveInt(val: unknown): number | undefined {
+  if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+    return Math.round(val);
+  }
+  if (typeof val === "string" && val.trim()) {
+    const n = Number(val.trim());
+    if (Number.isFinite(n) && n > 0) return Math.round(n);
+  }
+  return undefined;
+}
+
+function parseNonNegNumber(val: unknown): number | undefined {
+  if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+    return val;
+  }
+  if (typeof val === "string" && val.trim()) {
+    const n = Number(val.trim());
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return undefined;
+}
+
+function roundPrice(per1M: number): number {
+  return Math.round(per1M * 1_000_000) / 1_000_000;
+}
+
+function extractCatalogPricing(
+  rawMeta?: Record<string, unknown>,
+): ModelPricing | undefined {
+  if (!rawMeta || !rawMeta.pricing || typeof rawMeta.pricing !== "object") {
+    return undefined;
+  }
+  const p = rawMeta.pricing as Record<string, unknown>;
+  const pricing: ModelPricing = {};
+
+  // Direct per-1M fields take precedence when explicitly provided
+  const directIn = parseNonNegNumber(p.inputPer1M ?? p.input_per_1m);
+  const directOut = parseNonNegNumber(p.outputPer1M ?? p.output_per_1m);
+  const directCacheRead = parseNonNegNumber(
+    p.cachedInputPer1M ?? p.cached_input_per_1m,
+  );
+  const directCacheWrite = parseNonNegNumber(
+    p.cacheWritePer1M ?? p.cache_write_per_1m,
+  );
+
+  // OpenRouter-style per-token prices (strings or numbers in USD/token)
+  const promptPerToken = parseNonNegNumber(p.prompt);
+  const completionPerToken = parseNonNegNumber(p.completion);
+  const cacheReadPerToken = parseNonNegNumber(
+    p.input_cache_read ?? p.cache_read,
+  );
+  const cacheWritePerToken = parseNonNegNumber(
+    p.input_cache_write ?? p.cache_write,
+  );
+
+  if (directIn !== undefined) {
+    pricing.inputPer1M = roundPrice(directIn);
+  } else if (promptPerToken !== undefined) {
+    pricing.inputPer1M = roundPrice(promptPerToken * 1_000_000);
+  }
+
+  if (directOut !== undefined) {
+    pricing.outputPer1M = roundPrice(directOut);
+  } else if (completionPerToken !== undefined) {
+    pricing.outputPer1M = roundPrice(completionPerToken * 1_000_000);
+  }
+
+  if (directCacheRead !== undefined) {
+    pricing.cachedInputPer1M = roundPrice(directCacheRead);
+  } else if (cacheReadPerToken !== undefined) {
+    pricing.cachedInputPer1M = roundPrice(cacheReadPerToken * 1_000_000);
+  }
+
+  if (directCacheWrite !== undefined) {
+    pricing.cacheWritePer1M = roundPrice(directCacheWrite);
+  } else if (cacheWritePerToken !== undefined) {
+    pricing.cacheWritePer1M = roundPrice(cacheWritePerToken * 1_000_000);
+  }
+
+  return Object.keys(pricing).length > 0 ? pricing : undefined;
+}
+
+function extractCatalogCapabilities(
+  rawMeta?: Record<string, unknown>,
+): Pick<
+  RemoteModelEntry,
+  "contextWindow" | "maxOutputTokens" | "pricing" | "supportsTools" | "supportsVision"
+> {
+  if (!rawMeta) return {};
+  const topProvider =
+    rawMeta.top_provider && typeof rawMeta.top_provider === "object"
+      ? (rawMeta.top_provider as Record<string, unknown>)
+      : undefined;
+  const capabilities =
+    rawMeta.capabilities && typeof rawMeta.capabilities === "object"
+      ? (rawMeta.capabilities as Record<string, unknown>)
+      : undefined;
+  const architecture =
+    rawMeta.architecture && typeof rawMeta.architecture === "object"
+      ? (rawMeta.architecture as Record<string, unknown>)
+      : undefined;
+
+  const contextWindow =
+    parsePositiveInt(rawMeta.context_length) ??
+    parsePositiveInt(rawMeta.context_window) ??
+    parsePositiveInt(rawMeta.contextWindow) ??
+    parsePositiveInt(rawMeta.inputTokenLimit) ??
+    parsePositiveInt(rawMeta.max_context_tokens) ??
+    parsePositiveInt(topProvider?.context_length);
+
+  const maxOutputTokens =
+    parsePositiveInt(rawMeta.max_output_tokens) ??
+    parsePositiveInt(rawMeta.max_completion_tokens) ??
+    parsePositiveInt(rawMeta.maxOutputTokens) ??
+    parsePositiveInt(rawMeta.outputTokenLimit) ??
+    parsePositiveInt(topProvider?.max_completion_tokens);
+
+  const pricing = extractCatalogPricing(rawMeta);
+
+  let supportsTools: boolean | undefined;
+  if (typeof rawMeta.supports_tools === "boolean") {
+    supportsTools = rawMeta.supports_tools;
+  } else if (typeof rawMeta.supportsTools === "boolean") {
+    supportsTools = rawMeta.supportsTools;
+  } else if (typeof capabilities?.function_calling === "boolean") {
+    supportsTools = capabilities.function_calling;
+  } else if (typeof capabilities?.tools === "boolean") {
+    supportsTools = capabilities.tools;
+  } else if (Array.isArray(rawMeta.supported_parameters) && rawMeta.supported_parameters.length > 0) {
+    const params = rawMeta.supported_parameters.map((p) => String(p).toLowerCase());
+    supportsTools = params.includes("tools") || params.includes("tool_choice");
+  }
+
+  let supportsVision: boolean | undefined;
+  if (typeof rawMeta.supports_vision === "boolean") {
+    supportsVision = rawMeta.supports_vision;
+  } else if (typeof rawMeta.supportsVision === "boolean") {
+    supportsVision = rawMeta.supportsVision;
+  } else if (typeof capabilities?.vision === "boolean") {
+    supportsVision = capabilities.vision;
+  } else if (Array.isArray(architecture?.input_modalities)) {
+    supportsVision = architecture.input_modalities
+      .map((m) => String(m).toLowerCase())
+      .includes("image");
+  } else if (Array.isArray(rawMeta.input_modalities)) {
+    supportsVision = rawMeta.input_modalities
+      .map((m) => String(m).toLowerCase())
+      .includes("image");
+  } else if (typeof architecture?.modality === "string") {
+    const inputSide = architecture.modality.split("->")[0] ?? "";
+    supportsVision = /image/i.test(inputSide);
+  }
+
+  return {
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    ...(pricing !== undefined ? { pricing } : {}),
+    ...(supportsTools !== undefined ? { supportsTools } : {}),
+    ...(supportsVision !== undefined ? { supportsVision } : {}),
+  };
+}
+
 function parseRemoteModelCatalog(
   payload: unknown,
   protocol: ProtocolType,
@@ -508,6 +803,7 @@ function parseRemoteModelCatalog(
     const cleanId = id.trim();
     if (!cleanId || seen.has(cleanId)) return;
     seen.add(cleanId);
+    const extras = extractCatalogCapabilities(rawMeta);
     out.push({
       id: cleanId,
       ...(displayName && displayName.trim() && displayName.trim() !== cleanId
@@ -515,6 +811,7 @@ function parseRemoteModelCatalog(
         : {}),
       ...(ownedBy && ownedBy.trim() ? { ownedBy: ownedBy.trim() } : {}),
       supportedThinkingLevels: inferSupportedThinkingLevels(cleanId, protocol, rawMeta),
+      ...extras,
     });
   };
 
@@ -590,6 +887,7 @@ function parseRemoteModelCatalog(
                 ? m.display_name
                 : undefined,
             typeof m.owned_by === "string" ? m.owned_by : undefined,
+            m,
           );
         }
       }

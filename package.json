@@ -1,6 +1,6 @@
 {
   "name": "agy-mg",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "author": "sgyueran",
   "description": "Zero-patch Antigravity plugin & MCP App for OMP 12-role multi-model orchestration (/mg-swarm, /mg-helper) and multi-protocol worker dispatch (OpenAI, Responses, Anthropic, Gemini, System One, Magpie, and CLI bridges).",

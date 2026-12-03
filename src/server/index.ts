@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { runDoctor } from "../config/doctor.js";
 import { buildMagpieModelProfiles, detectMagpie } from "../config/magpie.js";
 import { MODEL_PRESETS, createProfileFromPreset } from "../config/presets.js";
 import {
@@ -28,6 +29,7 @@ import {
 import type {
   CliBridgeConfig,
   MaskedModelProfile,
+  ModelPricing,
   ModelProfile,
   ParallelRunResult,
   ParallelTaskSpec,
@@ -41,7 +43,9 @@ import {
   dispatchWorker,
   runSystemOneDecision,
 } from "../worker/dispatcher.js";
+import { cancelActiveRun, listActiveRuns } from "../worker/active-runs.js";
 import { getRun, listRuns } from "../worker/session-store.js";
+import { aggregateUsageStats } from "../worker/usage-stats.js";
 import {
   APP_RESOURCE_MIME_TYPE,
   APP_RESOURCE_URI,
@@ -49,7 +53,7 @@ import {
 } from "./app-html.js";
 
 const SERVER_NAME = "agy-mg";
-const SERVER_VERSION = "0.2.0";
+const SERVER_VERSION = "0.3.0";
 
 /** Keep CallToolResult well below Antigravity's 1 MiB trajectory cap */
 const MAX_STRUCTURED_BYTES = 260_000;
@@ -75,6 +79,13 @@ const CLI_BRIDGE_SCHEMA = z.object({
   promptMode: z.enum(["arg", "stdin"]).default("arg"),
   preset: CLI_PRESET_SCHEMA.optional(),
   timeoutMs: z.number().int().positive().optional(),
+});
+
+const MODEL_PRICING_SCHEMA = z.object({
+  inputPer1M: z.number().min(0).optional(),
+  outputPer1M: z.number().min(0).optional(),
+  cachedInputPer1M: z.number().min(0).optional(),
+  cacheWritePer1M: z.number().min(0).optional(),
 });
 
 const SYSTEM_ONE_QUESTION_SCHEMA = z.object({
@@ -104,6 +115,9 @@ const PARALLEL_TASK_SCHEMA = z.object({
   guardrailModel: z.string().optional(),
   guardrailThreshold: z.number().min(0).max(1).optional(),
   timeoutMs: z.number().int().positive().optional(),
+  maxCostUsd: z.number().positive().optional(),
+  maxTotalTokens: z.number().int().positive().optional(),
+  maxDurationMs: z.number().int().positive().optional(),
   label: z.string().optional(),
 });
 
@@ -228,10 +242,14 @@ function formatCacheStats(usage?: {
 
 function formatDispatchTextSummary(run: WorkerRunResult): string {
   const cachePart = formatCacheStats(run.usage);
+  const costPart =
+    typeof run.usage.estimatedCostUsd === "number" && run.usage.estimatedCostUsd > 0
+      ? ` | cost: ~$${run.usage.estimatedCostUsd.toFixed(4)}`
+      : "";
   const lines: string[] = [
     `[agy-mg] ${run.model} (${run.protocol}/${run.engine}) — ${run.status}`,
     `runId: ${run.runId} | sessionId: ${run.sessionId}`,
-    `steps: ${run.totalSteps} | duration: ${run.durationMs}ms | tokens: ${run.usage.totalTokens} (in=${run.usage.inputTokens}, out=${run.usage.outputTokens}${cachePart}) | policy: ${run.policy}`,
+    `steps: ${run.totalSteps} | duration: ${run.durationMs}ms | tokens: ${run.usage.totalTokens} (in=${run.usage.inputTokens}, out=${run.usage.outputTokens}${cachePart})${costPart} | policy: ${run.policy}`,
   ];
   if (run.fallbacks && run.fallbacks.length > 0) {
     lines.push(`fallbacks: ${run.fallbacks.join(" ; ")}`);
@@ -254,7 +272,23 @@ function formatDispatchTextSummary(run: WorkerRunResult): string {
   return lines.join("\n");
 }
 
-function formatParallelTextSummary(parallel: ParallelRunResult): string {
+/** Adaptive per-task inline summary budget: 1200..4000 chars, ~12k chars total */
+export function parallelSummaryBudget(taskCount: number): number {
+  return Math.max(1200, Math.min(4000, Math.floor(12000 / Math.max(1, taskCount))));
+}
+
+function normalizeSummaryText(text: string, maxChars: number): string {
+  const cleaned = text
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  return `${cleaned.slice(0, maxChars).trimEnd()}\n… [truncated ${cleaned.length - maxChars} chars; see runId for full trace]`;
+}
+
+export function formatParallelTextSummary(parallel: ParallelRunResult): string {
+  const budget = parallelSummaryBudget(parallel.results.length);
   const lines: string[] = [
     `[agy-mg parallel] ${parallel.succeeded}/${parallel.totalTasks} succeeded (${parallel.failed} failed) in ${parallel.durationMs}ms`,
   ];
@@ -263,12 +297,75 @@ function formatParallelTextSummary(parallel: ParallelRunResult): string {
     const files = r.filesChanged.length > 0 ? r.filesChanged.join(", ") : "none";
     const cachePart = formatCacheStats(r.usage);
     const fbPart = r.fallbacks?.length ? ` | fallbacks=${r.fallbacks.length}` : "";
-    const snippet = (r.summary || r.error || "").replace(/\s+/g, " ").slice(0, 240);
     lines.push(
-      `- ${tag}: ${r.status} | runId=${r.runId} | sessionId=${r.sessionId} | tok=${r.usage.totalTokens}${cachePart}${fbPart} | files=${files} | ${snippet}`,
+      "",
+      `- ${tag}: ${r.status} | runId=${r.runId} | sessionId=${r.sessionId} | tok=${r.usage.totalTokens}${cachePart}${fbPart} | files=${files}`,
     );
+    if (r.error && r.error !== r.summary) {
+      lines.push(`  error: ${normalizeSummaryText(r.error, 600).replace(/\n/g, "\n  ")}`);
+    }
+    const summary = normalizeSummaryText(r.summary || r.error || "", budget);
+    if (summary) {
+      lines.push(summary.replace(/^/gm, "  "));
+    } else {
+      lines.push("  (empty summary)");
+    }
   }
   return lines.join("\n");
+}
+
+type ProgressExtra = {
+  _meta?: { progressToken?: string | number };
+  sendNotification: (notification: {
+    method: "notifications/progress";
+    params: {
+      progressToken: string | number;
+      progress: number;
+      total?: number;
+      message?: string;
+    };
+  }) => Promise<void>;
+};
+
+function describeStepEvent(event: WorkerStepEvent): string {
+  const parts: string[] = [event.kind];
+  if (event.toolName) parts.push(event.toolName);
+  const text = (event.text ?? event.toolOutput ?? event.guardrailReason ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const head = parts.join(" ");
+  return text ? `${head}: ${text.slice(0, 160)}` : head;
+}
+
+/**
+ * Builds a progress notifier that never throws and keeps progress strictly
+ * increasing (MCP spec) even when several events share the same step number.
+ */
+function createProgressNotifier(extra: ProgressExtra) {
+  const token = extra._meta?.progressToken;
+  let last = 0;
+  return (progress: number, total: number | undefined, message: string): void => {
+    if (token === undefined) return;
+    let next = Math.max(progress, last + 0.001);
+    if (total !== undefined && progress < total) next = Math.min(next, total - 0.001);
+    if (next <= last) next = last + 0.0001;
+    last = next;
+    try {
+      void extra
+        .sendNotification({
+          method: "notifications/progress",
+          params: {
+            progressToken: token,
+            progress: Number(next.toFixed(4)),
+            ...(total !== undefined ? { total } : {}),
+            message: redactSecretText(message).slice(0, 400),
+          },
+        })
+        .catch(() => undefined);
+    } catch {
+      // Notification failures must never break worker runs
+    }
+  };
 }
 
 function formatModelsListText(
@@ -372,6 +469,8 @@ interface SaveModelInput {
   systemPrompt?: string;
   temperature?: number;
   maxTokens?: number;
+  contextWindow?: number;
+  pricing?: ModelPricing;
   reasoningEffort?: string;
   supportedThinkingLevels?: ModelProfile["supportedThinkingLevels"];
   maxSteps?: number;
@@ -437,6 +536,9 @@ async function saveModelProfileInput(
     temperature:
       input.temperature !== undefined ? input.temperature : baseProfile.temperature,
     maxTokens: input.maxTokens !== undefined ? input.maxTokens : baseProfile.maxTokens,
+    contextWindow:
+      input.contextWindow !== undefined ? input.contextWindow : baseProfile.contextWindow,
+    pricing: input.pricing !== undefined ? input.pricing : baseProfile.pricing,
     reasoningEffort:
       input.reasoningEffort !== undefined
         ? input.reasoningEffort
@@ -583,6 +685,7 @@ async function buildPanelState(
     presets: MODEL_PRESETS,
     magpie,
     runs,
+    activeRuns: listActiveRuns(),
     dataDir,
   };
 }
@@ -665,7 +768,16 @@ export function createAgyMgServer(options: AgyMgServerOptions = {}): McpServer {
         guardrailModel: z.string().optional().describe("System One guardrail alias"),
         guardrailThreshold: z.number().min(0).max(1).optional().describe("Guardrail threshold"),
         timeoutMs: z.number().int().positive().optional().describe("Timeout ms"),
+        maxCostUsd: z.number().positive().optional().describe("Max estimated cost budget in USD"),
+        maxTotalTokens: z.number().int().positive().optional().describe("Max total token budget"),
+        maxDurationMs: z.number().int().positive().optional().describe("Max wall-clock duration ms"),
         label: z.string().optional().describe("Run label"),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
       },
       _meta: {
         ui: {
@@ -676,6 +788,8 @@ export function createAgyMgServer(options: AgyMgServerOptions = {}): McpServer {
     async (args, extra) => {
       try {
         const config = await loadConfig(dataDir);
+        const notify = createProgressNotifier(extra as unknown as ProgressExtra);
+        const maxSteps = args.maxSteps ?? getModel(config, args.model)?.maxSteps ?? 20;
         const result = await dispatchWorker(config, dataDir, {
           model: args.model,
           task: args.task,
@@ -690,8 +804,18 @@ export function createAgyMgServer(options: AgyMgServerOptions = {}): McpServer {
           guardrailModel: args.guardrailModel,
           guardrailThreshold: args.guardrailThreshold,
           timeoutMs: args.timeoutMs,
+          maxCostUsd: args.maxCostUsd,
+          maxTotalTokens: args.maxTotalTokens,
+          maxDurationMs: args.maxDurationMs,
           label: args.label,
           signal: extra.signal,
+          onStep: (event) => {
+            notify(
+              event.step,
+              maxSteps,
+              `[${args.label ?? args.model}] step ${event.step}/${maxSteps} ${describeStepEvent(event)}`,
+            );
+          },
         });
 
         const bounded = boundWorkerRunForTransport(result);
@@ -724,21 +848,39 @@ export function createAgyMgServer(options: AgyMgServerOptions = {}): McpServer {
         tasks: z.array(PARALLEL_TASK_SCHEMA).min(1).max(32),
         concurrency: z.number().int().min(1).max(16).optional().describe("Max concurrent worker executions (default 3)"),
       },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
       _meta: {
         ui: {
           resourceUri: APP_RESOURCE_URI,
         },
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const config = await loadConfig(dataDir);
         const specs: ParallelTaskSpec[] = args.tasks.map((t) => ({ ...t }));
+        const notify = createProgressNotifier(extra as unknown as ProgressExtra);
         const parallel = await dispatchParallelWorkers(
           config,
           dataDir,
           specs,
           args.concurrency ?? 3,
+          undefined,
+          {
+            signal: extra.signal,
+            onProgress: (info) => {
+              notify(
+                info.completed,
+                info.total,
+                `${info.completed}/${info.total} done | [${info.label}] step ${info.event.step} ${describeStepEvent(info.event)}`,
+              );
+            },
+          },
         );
         const bounded = boundParallelResultForTransport(parallel);
         return {
@@ -794,6 +936,12 @@ export function createAgyMgServer(options: AgyMgServerOptions = {}): McpServer {
           )
           .optional()
           .describe("Optional prior conversation history"),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
       },
     },
     async (args, extra) => {
@@ -857,6 +1005,12 @@ export function createAgyMgServer(options: AgyMgServerOptions = {}): McpServer {
         imageUrl: z.string().optional().describe("Optional image URL or data URI for visual/box questions"),
         timeoutMs: z.number().int().positive().optional(),
         context: z.record(z.string(), z.unknown()).optional(),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
       },
     },
     async (args, extra) => {
@@ -933,6 +1087,8 @@ export function createAgyMgServer(options: AgyMgServerOptions = {}): McpServer {
         systemPrompt: z.string().optional(),
         temperature: z.number().min(0).max(2).optional(),
         maxTokens: z.number().int().positive().optional(),
+        contextWindow: z.number().int().positive().optional().describe("Context window size in tokens"),
+        pricing: MODEL_PRICING_SCHEMA.optional().describe("Token pricing (USD per 1M tokens)"),
         reasoningEffort: z.string().optional(),
         supportedThinkingLevels: z
           .array(z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"]))
@@ -949,6 +1105,12 @@ export function createAgyMgServer(options: AgyMgServerOptions = {}): McpServer {
         roleBindings: z.record(z.string(), z.string().nullable()).optional().describe("OMP model-roles bindings for 'bind_roles' or 'settings' (set alias string to bind, null to unbind)"),
         onlyModelIds: z.array(z.string()).optional().describe("Optional filter list for magpie_import"),
         prefix: z.string().optional().describe("Optional alias prefix for magpie_import"),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
       },
     },
     async (args, extra) => {
@@ -1013,7 +1175,10 @@ export function createAgyMgServer(options: AgyMgServerOptions = {}): McpServer {
                 systemPrompt: args.systemPrompt,
                 temperature: args.temperature,
                 maxTokens: args.maxTokens,
+                contextWindow: args.contextWindow,
+                pricing: args.pricing,
                 reasoningEffort: args.reasoningEffort,
+                supportedThinkingLevels: args.supportedThinkingLevels,
                 maxSteps: args.maxSteps,
                 timeoutMs: args.timeoutMs,
                 toolPolicy: args.toolPolicy,
@@ -1264,6 +1429,12 @@ export function createAgyMgServer(options: AgyMgServerOptions = {}): McpServer {
         tab: z.enum(["models", "runs"]).optional().describe("可选初始标签页"),
         runId: z.string().optional().describe("可选，在运行记录标签页聚焦的 runId"),
       },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       _meta: {
         ui: {
           resourceUri: APP_RESOURCE_URI,
@@ -1359,6 +1530,8 @@ export function createAgyMgServer(options: AgyMgServerOptions = {}): McpServer {
         systemPrompt: z.string().optional(),
         temperature: z.number().min(0).max(2).optional(),
         maxTokens: z.number().int().positive().optional(),
+        contextWindow: z.number().int().positive().optional(),
+        pricing: MODEL_PRICING_SCHEMA.optional(),
         reasoningEffort: z.string().optional(),
         supportedThinkingLevels: z
           .array(z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"]))
@@ -1492,6 +1665,127 @@ export function createAgyMgServer(options: AgyMgServerOptions = {}): McpServer {
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         return toolError(`Failed to load run detail: ${redactSecretText(msg)}`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_list_active_runs",
+    {
+      title: "List Active Worker Runs (App)",
+      description: "Returns in-flight worker runs (step, last tool, tokens) for live UI progress.",
+      inputSchema: {},
+      _meta: APP_ONLY_META,
+    },
+    async () => {
+      try {
+        const activeRuns = listActiveRuns();
+        return {
+          content: [{ type: "text", text: `${activeRuns.length} active run(s).` }],
+          structuredContent: { activeRuns },
+        };
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return toolError(`Failed to list active runs: ${redactSecretText(msg)}`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_cancel_run",
+    {
+      title: "Cancel Active Worker Run (App)",
+      description: "Aborts an in-flight worker run by runId.",
+      inputSchema: {
+        runId: z.string().min(1),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const runId = args.runId.trim();
+        const cancelled = cancelActiveRun(runId);
+        return {
+          content: [
+            {
+              type: "text",
+              text: cancelled ? `Cancel requested for run ${runId}.` : `Run ${runId} is not active.`,
+            },
+          ],
+          structuredContent: { ok: true, cancelled, runId },
+        };
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return toolError(`Failed to cancel run: ${redactSecretText(msg)}`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_run_doctor",
+    {
+      title: "Run agy-mg Doctor Diagnostics (App)",
+      description: "Checks Node.js version, plugin install integrity, dataDir consistency, model env vars, and role bindings.",
+      inputSchema: {
+        probeNetwork: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const report = await runDoctor({
+          dataDir,
+          probeNetwork: args?.probeNetwork,
+        });
+        const failCount = report.checks.filter((c) => c.status === "fail").length;
+        const warnCount = report.checks.filter((c) => c.status === "warn").length;
+        return {
+          content: [
+            {
+              type: "text",
+              text: report.ok
+                ? `Doctor passed (${report.checks.length} checks, ${warnCount} warnings).`
+                : `Doctor found ${failCount} failure(s) and ${warnCount} warning(s).`,
+            },
+          ],
+          structuredContent: { report },
+        };
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return toolError(`Failed to run doctor: ${redactSecretText(msg)}`);
+      }
+    },
+  );
+
+  server.registerTool(
+    "app_get_usage_stats",
+    {
+      title: "Get Usage & Cache Statistics (App)",
+      description: "Aggregates recent worker run token usage, cache hit rate, latency percentiles, and estimated USD spend.",
+      inputSchema: {
+        sinceDays: z.number().positive().optional(),
+        limit: z.number().int().min(1).max(500).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const usage = await aggregateUsageStats(dataDir, {
+          sinceDays: args?.sinceDays,
+          limit: args?.limit,
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Aggregated ${usage.totalRuns} run(s), ${usage.totals.totalTokens} tokens, ${usage.totals.cacheHitRate.toFixed(1)}% cache hit.`,
+            },
+          ],
+          structuredContent: { usage },
+        };
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return toolError(`Failed to aggregate usage stats: ${redactSecretText(msg)}`);
       }
     },
   );

@@ -122,7 +122,7 @@ npm run install:plugin
   - `gemini` — Google Gemini REST API（支持 `:streamGenerateContent?alt=sse` 与 `thoughtSignature` 保留）
   - `system_one` — System One 快速结构化决策（`/v1/systemone` & `/v1/decisions`，支持 `noul`/`choice`/`score`/`box` 与写前安全护栏）
 - **引擎**：
-  - `agent`：内置编码代理循环（`read_file`、`write_file`、`edit_file`、`delete_file`、`list_dir`、`search_files`、`glob_files`、`run_command`），支持 SSE 流式按块重置空闲超时、同轮只读工具并发、单步无缝 OMP 回退、长对话自动折叠、`sessionId` 续跑、自动日志轮转、多模态图片输入（`images`）与 `writablePaths` 写隔离。
+  - `agent`：内置编码代理循环（`read_file`、`read_files`、`write_file`、`edit_file`、`delete_file`、`list_dir`、`search_files`、`glob_files`、`run_command`），支持 SSE 流式按块重置空闲超时、同轮只读工具并发、单步无缝 OMP 回退、75%→45% 水位自动折叠、成本/Token/耗时与死循环护栏、运行中取消与进度推送、`sessionId` 续跑、自动日志轮转、多模态图片输入（`images`）与 `writablePaths` 写隔离。
   - `direct`：单轮直连问答/识图/决策（无工具循环）。
   - `cli`：桥接本机外部编码 CLI（`claude`、`codex`、`opencode` 或自定义命令）。
 
@@ -131,6 +131,8 @@ npm run install:plugin
 ```bash
 agy-mg --help
 agy-mg install-plugin [--target <dir>]
+agy-mg doctor
+agy-mg usage [--days 7]
 agy-mg models list
 agy-mg models fetch --protocol openai --base-url https://api.deepseek.com/v1 --api-key '${DEEPSEEK_API_KEY}'
 agy-mg models test worker

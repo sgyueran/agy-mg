@@ -21,6 +21,8 @@ import { extractBase64Payload } from "./images.js";
 const ANTHROPIC_DEFAULT_PATH = "/v1/messages";
 const ANTHROPIC_VERSION = "2023-06-01";
 const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096;
+const MAX_AUTO_THINKING_TOKENS = 32_768;
+const MIN_THINKING_OUTPUT_HEADROOM = 1024;
 
 const THINKING_BUDGET_MAP: Record<string, number> = {
   minimal: 1024,
@@ -88,6 +90,7 @@ interface AnthropicResponse {
 function buildSystemAndMessages(
   messages: UnifiedMessage[],
   systemPrompt?: string,
+  thinkingEnabled = false,
 ): { system?: string; anthropicMessages: AnthropicMessagePayload[] } {
   const systemParts: string[] = [];
   if (systemPrompt?.trim()) {
@@ -149,15 +152,24 @@ function buildSystemAndMessages(
 
     if (msg.role === "assistant") {
       const blocks: AnthropicContentBlock[] = [];
-      if (msg.thinkingBlocks && msg.thinkingBlocks.length > 0) {
+      if (thinkingEnabled && msg.thinkingBlocks && msg.thinkingBlocks.length > 0) {
         for (const tb of msg.thinkingBlocks) {
-          if (tb.type === "redacted_thinking" && typeof tb.data === "string") {
+          if (
+            tb.type === "redacted_thinking" &&
+            typeof tb.data === "string" &&
+            tb.data.length > 0
+          ) {
             blocks.push({ type: "redacted_thinking", data: tb.data });
-          } else if (tb.type === "thinking" && typeof tb.thinking === "string") {
+          } else if (
+            tb.type === "thinking" &&
+            typeof tb.thinking === "string" &&
+            typeof tb.signature === "string" &&
+            tb.signature.trim().length > 0
+          ) {
             blocks.push({
               type: "thinking",
               thinking: tb.thinking,
-              ...(tb.signature ? { signature: tb.signature } : {}),
+              signature: tb.signature,
             });
           }
         }
@@ -224,15 +236,21 @@ function extractUsage(
   raw: AnthropicResponse["usage"],
 ): TokenUsage | undefined {
   if (!raw) return undefined;
-  const inputTokens = raw.input_tokens ?? 0;
+  const uncachedInput = raw.input_tokens ?? 0;
+  const cacheRead = raw.cache_read_input_tokens;
+  const cacheCreation = raw.cache_creation_input_tokens;
+  const inputTokens = uncachedInput + (cacheRead ?? 0) + (cacheCreation ?? 0);
   const outputTokens = raw.output_tokens ?? 0;
   const usage: TokenUsage = {
     inputTokens,
     outputTokens,
     totalTokens: inputTokens + outputTokens,
   };
-  if (raw.cache_read_input_tokens !== undefined) {
-    usage.cachedInputTokens = raw.cache_read_input_tokens;
+  if (cacheRead !== undefined) {
+    usage.cachedInputTokens = cacheRead;
+  }
+  if (cacheCreation !== undefined) {
+    usage.cacheCreationInputTokens = cacheCreation;
   }
   return usage;
 }
@@ -250,15 +268,45 @@ export async function invokeAnthropic(
     "anthropic",
   );
 
+  const explicitMaxTokens = request.maxTokens ?? profile.maxTokens;
+  let maxTokens = explicitMaxTokens ?? DEFAULT_ANTHROPIC_MAX_TOKENS;
+
+  const reasoningEffort = (
+    request.reasoningEffort ?? profile.reasoningEffort
+  )?.trim().toLowerCase();
+
+  let thinkingEnabled = false;
+  let thinkingConfig: { type: "enabled"; budget_tokens: number } | undefined;
+  if (reasoningEffort && reasoningEffort !== "none") {
+    const desiredBudget = THINKING_BUDGET_MAP[reasoningEffort] ?? 4096;
+    const maxTokensCap = Math.max(
+      MAX_AUTO_THINKING_TOKENS,
+      explicitMaxTokens ?? 0,
+    );
+    const budgetTokens = Math.max(
+      1024,
+      Math.min(desiredBudget, maxTokensCap - MIN_THINKING_OUTPUT_HEADROOM),
+    );
+    if (maxTokens <= budgetTokens) {
+      maxTokens = Math.min(
+        maxTokensCap,
+        budgetTokens + MIN_THINKING_OUTPUT_HEADROOM,
+      );
+    }
+    thinkingConfig = {
+      type: "enabled",
+      budget_tokens: budgetTokens,
+    };
+    thinkingEnabled = true;
+  }
+
   const systemPrompt =
     request.systemPrompt !== undefined ? request.systemPrompt : profile.systemPrompt;
   const { system, anthropicMessages } = buildSystemAndMessages(
     request.messages,
     systemPrompt,
+    thinkingEnabled,
   );
-
-  let maxTokens =
-    request.maxTokens ?? profile.maxTokens ?? DEFAULT_ANTHROPIC_MAX_TOKENS;
 
   const payload: Record<string, unknown> = {
     model: profile.modelId,
@@ -266,7 +314,7 @@ export async function invokeAnthropic(
     messages: anthropicMessages,
   };
 
-  const enablePromptCache = request.enablePromptCache === true;
+  const enablePromptCache = request.enablePromptCache !== false;
 
   if (system) {
     payload.system = enablePromptCache
@@ -319,23 +367,8 @@ export async function invokeAnthropic(
     }
   }
 
-  const reasoningEffort = (
-    request.reasoningEffort ?? profile.reasoningEffort
-  )?.trim().toLowerCase();
-
-  let thinkingEnabled = false;
-  if (reasoningEffort && reasoningEffort !== "none") {
-    const desiredBudget = THINKING_BUDGET_MAP[reasoningEffort] ?? 4096;
-    const budgetTokens = Math.max(1024, desiredBudget);
-    if (maxTokens <= budgetTokens) {
-      maxTokens = budgetTokens + 1024;
-      payload.max_tokens = maxTokens;
-    }
-    payload.thinking = {
-      type: "enabled",
-      budget_tokens: budgetTokens,
-    };
-    thinkingEnabled = true;
+  if (thinkingConfig) {
+    payload.thinking = thinkingConfig;
   }
 
   const temperature = request.temperature ?? profile.temperature;
@@ -402,9 +435,11 @@ export async function invokeAnthropic(
     let responseId: string | undefined;
     let modelName: string | undefined;
     let stopReason: string | undefined;
-    let inputTokens = 0;
+    let uncachedInputTokens = 0;
     let outputTokens = 0;
     let cachedInputTokens: number | undefined;
+    let cacheCreationInputTokens: number | undefined;
+    let sawUsage = false;
 
     for await (const ev of result.stream) {
       const trimmed = ev.data.trim();
@@ -437,10 +472,18 @@ export async function invokeAnthropic(
         if (msg?.id) responseId = msg.id;
         if (msg?.model) modelName = msg.model;
         if (msg?.usage) {
-          inputTokens = msg.usage.input_tokens ?? inputTokens;
-          outputTokens = msg.usage.output_tokens ?? outputTokens;
+          sawUsage = true;
+          if (msg.usage.input_tokens !== undefined) {
+            uncachedInputTokens = msg.usage.input_tokens;
+          }
+          if (msg.usage.output_tokens !== undefined) {
+            outputTokens = msg.usage.output_tokens;
+          }
           if (msg.usage.cache_read_input_tokens !== undefined) {
             cachedInputTokens = msg.usage.cache_read_input_tokens;
+          }
+          if (msg.usage.cache_creation_input_tokens !== undefined) {
+            cacheCreationInputTokens = msg.usage.cache_creation_input_tokens;
           }
         }
       } else if (evType === "content_block_start") {
@@ -489,10 +532,16 @@ export async function invokeAnthropic(
         const delta = parsed.delta as { stop_reason?: string } | undefined;
         if (delta?.stop_reason) stopReason = delta.stop_reason;
         const u = parsed.usage as AnthropicResponse["usage"] | undefined;
-        if (u?.output_tokens !== undefined) outputTokens = u.output_tokens;
-        if (u?.input_tokens !== undefined) inputTokens = u.input_tokens;
-        if (u?.cache_read_input_tokens !== undefined) {
-          cachedInputTokens = u.cache_read_input_tokens;
+        if (u) {
+          sawUsage = true;
+          if (u.output_tokens !== undefined) outputTokens = u.output_tokens;
+          if (u.input_tokens !== undefined) uncachedInputTokens = u.input_tokens;
+          if (u.cache_read_input_tokens !== undefined) {
+            cachedInputTokens = u.cache_read_input_tokens;
+          }
+          if (u.cache_creation_input_tokens !== undefined) {
+            cacheCreationInputTokens = u.cache_creation_input_tokens;
+          }
         }
       }
     }
@@ -524,13 +573,22 @@ export async function invokeAnthropic(
       }
     }
 
+    const totalInputTokens =
+      uncachedInputTokens + (cachedInputTokens ?? 0) + (cacheCreationInputTokens ?? 0);
     const usage: TokenUsage | undefined =
-      inputTokens > 0 || outputTokens > 0 || cachedInputTokens !== undefined
+      sawUsage ||
+      totalInputTokens > 0 ||
+      outputTokens > 0 ||
+      cachedInputTokens !== undefined ||
+      cacheCreationInputTokens !== undefined
         ? {
-            inputTokens,
+            inputTokens: totalInputTokens,
             outputTokens,
-            totalTokens: inputTokens + outputTokens,
+            totalTokens: totalInputTokens + outputTokens,
             ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+            ...(cacheCreationInputTokens !== undefined
+              ? { cacheCreationInputTokens }
+              : {}),
           }
         : undefined;
     const reasoning =

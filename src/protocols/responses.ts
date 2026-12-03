@@ -9,6 +9,7 @@ import type {
 } from "../types.js";
 import {
   ProtocolError,
+  collectSecretValues,
   hasHeader,
   joinEndpointUrl,
   mergeHeaders,
@@ -239,19 +240,26 @@ export async function invokeResponses(
     }
   }
 
-  const temperature = request.temperature ?? profile.temperature;
-  if (temperature !== undefined) {
-    payload.temperature = temperature;
-  }
-
   const maxTokens = request.maxTokens ?? profile.maxTokens;
   if (maxTokens !== undefined) {
     payload.max_output_tokens = maxTokens;
   }
 
-  const reasoningEffort = request.reasoningEffort ?? profile.reasoningEffort;
+  const reasoningEffort = (
+    request.reasoningEffort ?? profile.reasoningEffort
+  )?.trim();
+  const hasActiveReasoning = Boolean(
+    reasoningEffort && reasoningEffort.toLowerCase() !== "none",
+  );
   if (reasoningEffort !== undefined && reasoningEffort !== "") {
-    payload.reasoning = { effort: reasoningEffort };
+    payload.reasoning = hasActiveReasoning
+      ? { effort: reasoningEffort, summary: "auto" }
+      : { effort: reasoningEffort };
+  }
+
+  const temperature = request.temperature ?? profile.temperature;
+  if (temperature !== undefined && !hasActiveReasoning) {
+    payload.temperature = temperature;
   }
 
   const wantStream = request.stream !== false;
@@ -360,6 +368,8 @@ export async function invokeResponses(
   if (result.mode === "sse") {
     const textParts: string[] = [];
     const reasoningParts: string[] = [];
+    const doneTextParts: string[] = [];
+    const doneReasoningParts: string[] = [];
     const fnCalls = new Map<
       string,
       { id: string; name: string; rawArguments: string; order: number }
@@ -379,17 +389,33 @@ export async function invokeResponses(
       const evType =
         (typeof parsed.type === "string" ? parsed.type : undefined) ?? ev.event ?? "";
 
-      if (evType === "error" || (parsed.error && evType !== "response.completed")) {
-        const rawErr = parsed.error as { message?: string } | string | undefined;
+      if (
+        evType === "error" ||
+        evType === "response.failed" ||
+        (parsed.error && evType !== "response.completed")
+      ) {
+        const respObj =
+          parsed.response && typeof parsed.response === "object"
+            ? (parsed.response as {
+                error?: { message?: string; code?: string } | string;
+              })
+            : undefined;
+        const rawErr = (respObj?.error ?? parsed.error) as
+          | { message?: string; code?: string }
+          | string
+          | undefined;
         const errMsg =
           typeof rawErr === "string"
             ? rawErr
-            : rawErr?.message || (typeof parsed.message === "string" ? parsed.message : JSON.stringify(parsed));
+            : rawErr?.message ||
+              (typeof parsed.message === "string"
+                ? parsed.message
+                : rawErr?.code || JSON.stringify(parsed));
         throw new ProtocolError(`responses stream error: ${errMsg}`, {
           provider: "responses",
           retryable: true,
           code: "STREAM_ERROR",
-          secrets: [apiKey],
+          secrets: collectSecretValues(apiKey, merged),
         });
       }
 
@@ -426,10 +452,76 @@ export async function invokeResponses(
         if (entry && typeof parsed.arguments === "string") {
           entry.rawArguments = parsed.arguments;
         }
+      } else if (evType === "response.output_item.done") {
+        const item = parsed.item as ResponsesApiOutputItem | undefined;
+        if (item?.type === "function_call") {
+          const fallbackKey = `idx_${String(parsed.output_index ?? fnOrder)}`;
+          const primaryKey = item.id || item.call_id || fallbackKey;
+          const existing =
+            (item.id ? fnCalls.get(item.id) : undefined) ??
+            (item.call_id ? fnCalls.get(item.call_id) : undefined) ??
+            fnCalls.get(fallbackKey);
+          const argsStr =
+            typeof item.arguments === "string"
+              ? item.arguments
+              : item.arguments && typeof item.arguments === "object"
+                ? JSON.stringify(item.arguments)
+                : "";
+          if (existing) {
+            if (item.call_id || item.id) {
+              existing.id = item.call_id || item.id || existing.id;
+            }
+            if (item.name) existing.name = item.name;
+            if (argsStr) existing.rawArguments = argsStr;
+          } else if (item.name) {
+            fnCalls.set(primaryKey, {
+              id: item.call_id || item.id || primaryKey,
+              name: item.name,
+              rawArguments: argsStr,
+              order: fnOrder++,
+            });
+          }
+        } else if (item?.type === "message" && Array.isArray(item.content)) {
+          for (const part of item.content) {
+            if (
+              (part.type === "output_text" || part.type === "text") &&
+              typeof part.text === "string" &&
+              part.text
+            ) {
+              doneTextParts.push(part.text);
+            } else if (part.type === "refusal" && typeof part.refusal === "string" && part.refusal) {
+              doneTextParts.push(part.refusal);
+            }
+          }
+        } else if (item?.type === "reasoning") {
+          if (Array.isArray(item.summary)) {
+            for (const entry of item.summary) {
+              if (typeof entry === "string" && entry) {
+                doneReasoningParts.push(entry);
+              } else if (
+                entry &&
+                typeof entry === "object" &&
+                typeof entry.text === "string" &&
+                entry.text
+              ) {
+                doneReasoningParts.push(entry.text);
+              }
+            }
+          }
+          if (Array.isArray(item.content)) {
+            for (const part of item.content) {
+              if (typeof part.text === "string" && part.text) {
+                doneReasoningParts.push(part.text);
+              }
+            }
+          }
+          if (typeof item.text === "string" && item.text) {
+            doneReasoningParts.push(item.text);
+          }
+        }
       } else if (
         evType === "response.completed" ||
-        evType === "response.incomplete" ||
-        evType === "response.failed"
+        evType === "response.incomplete"
       ) {
         if (parsed.response && typeof parsed.response === "object") {
           finalResponse = parsed.response as ResponsesApiResponse;
@@ -437,34 +529,53 @@ export async function invokeResponses(
       }
     }
 
+    const assembledToolCalls = (): UnifiedToolCall[] =>
+      Array.from(fnCalls.values())
+        .sort((a, b) => a.order - b.order)
+        .filter((entry) => Boolean(entry.name))
+        .map((entry) => {
+          const { args, rawArguments } = parseToolArguments(entry.rawArguments);
+          return {
+            id: entry.id,
+            name: entry.name,
+            arguments: args,
+            ...(rawArguments !== undefined ? { rawArguments } : {}),
+          };
+        });
+
     const totalLatency = Date.now() - startMs;
     if (finalResponse) {
       const extracted = extractFromResponse(finalResponse, totalLatency, true);
-      if (!extracted.text && textParts.length > 0) {
-        extracted.text = textParts.join("");
+      if (!extracted.text) {
+        if (textParts.length > 0) extracted.text = textParts.join("");
+        else if (doneTextParts.length > 0) extracted.text = doneTextParts.join("");
       }
-      if (!extracted.reasoning && reasoningParts.length > 0) {
-        extracted.reasoning = reasoningParts.join("");
+      if (!extracted.reasoning) {
+        if (reasoningParts.length > 0) extracted.reasoning = reasoningParts.join("");
+        else if (doneReasoningParts.length > 0) {
+          extracted.reasoning = doneReasoningParts.join("\n");
+        }
+      }
+      if (extracted.toolCalls.length === 0 && fnCalls.size > 0) {
+        extracted.toolCalls = assembledToolCalls();
+        if (extracted.toolCalls.length > 0) {
+          extracted.finishReason = "tool_calls";
+        }
       }
       return extracted;
     }
 
-    const toolCalls: UnifiedToolCall[] = Array.from(fnCalls.values())
-      .sort((a, b) => a.order - b.order)
-      .filter((entry) => Boolean(entry.name))
-      .map((entry) => {
-        const { args, rawArguments } = parseToolArguments(entry.rawArguments);
-        return {
-          id: entry.id,
-          name: entry.name,
-          arguments: args,
-          ...(rawArguments !== undefined ? { rawArguments } : {}),
-        };
-      });
+    const toolCalls = assembledToolCalls();
     const reasoning =
-      reasoningParts.length > 0 ? reasoningParts.join("") : undefined;
+      reasoningParts.length > 0
+        ? reasoningParts.join("")
+        : doneReasoningParts.length > 0
+          ? doneReasoningParts.join("\n")
+          : undefined;
+    const text =
+      textParts.length > 0 ? textParts.join("") : doneTextParts.join("");
     return {
-      text: textParts.join(""),
+      text,
       ...(reasoning !== undefined ? { reasoning } : {}),
       toolCalls,
       finishReason: toolCalls.length > 0 ? "tool_calls" : "stop",

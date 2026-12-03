@@ -5,12 +5,14 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import type {
   CliPresetType,
+  DoctorReport,
   EngineType,
   FetchRemoteModelsResult,
   MagpieStatus,
   MaskedAgyMgConfig,
   MaskedModelProfile,
   ModelPreset,
+  ModelPricing,
   ModelTestResult,
   ParallelRunResult,
   ProtocolType,
@@ -23,8 +25,24 @@ import type {
   WorkerRunResult,
   WorkerStepEvent,
 } from "../types.js";
+import type { UsageBucket, UsageReport } from "../worker/usage-stats.js";
 
 type TabId = "models" | "runs";
+
+interface ActiveRunInfo {
+  runId: string;
+  sessionId: string;
+  model: string;
+  label?: string;
+  task: string;
+  cwd: string;
+  startedAt: string;
+  currentStep: number;
+  maxSteps: number;
+  lastTool?: string;
+  lastEventText?: string;
+  totalTokens: number;
+}
 
 interface PanelStatePayload {
   kind?: "panel_state";
@@ -34,6 +52,7 @@ interface PanelStatePayload {
   presets: ModelPreset[];
   magpie: MagpieStatus;
   runs: RunSummary[];
+  activeRuns?: ActiveRunInfo[];
   dataDir?: string;
 }
 
@@ -69,6 +88,11 @@ interface ModelFormDraft {
   maxSteps: string;
   temperature: string;
   maxTokens: string;
+  contextWindow: string;
+  priceInputPer1M: string;
+  priceOutputPer1M: string;
+  priceCachedInputPer1M: string;
+  priceCacheWritePer1M: string;
   timeoutMs: string;
   reasoningEffort: string;
   supportedThinkingLevels?: ReasoningEffort[];
@@ -91,6 +115,8 @@ interface UiState {
   presets: ModelPreset[];
   magpie: MagpieStatus | null;
   runs: RunSummary[];
+  activeRuns: ActiveRunInfo[];
+  cancellingRunIds: string[];
   dataDir: string;
   inlineRun: WorkerRunResult | null;
   inlineParallel: ParallelRunResult | null;
@@ -119,6 +145,12 @@ interface UiState {
   draft: ModelFormDraft | null;
   toast: ToastState | null;
   pendingToolInput: Record<string, unknown> | null;
+  inlineInFlight: boolean;
+  usageStats: UsageReport | null;
+  usageSinceDays: number | undefined;
+  loadingUsageStats: boolean;
+  doctorReport: DoctorReport | null;
+  runningDoctor: boolean;
 }
 
 const PROTOCOL_LABELS: Record<ProtocolType, string> = {
@@ -155,6 +187,8 @@ const state: UiState = {
   presets: [],
   magpie: null,
   runs: [],
+  activeRuns: [],
+  cancellingRunIds: [],
   dataDir: "",
   inlineRun: null,
   inlineParallel: null,
@@ -183,12 +217,25 @@ const state: UiState = {
   draft: null,
   toast: null,
   pendingToolInput: null,
+  inlineInFlight: false,
+  usageStats: null,
+  usageSinceDays: 7,
+  loadingUsageStats: false,
+  doctorReport: null,
+  runningDoctor: false,
 };
 
-const app = new App({ name: "agy-mg", version: "0.2.0" }, {});
+const app = new App({ name: "agy-mg", version: "0.3.0" }, {});
 let toastTimer: number | undefined;
 let stateFetchInFlight: Promise<void> | null = null;
 let receivedToolResult = false;
+let runDetailRequestSeq = 0;
+let usageStatsRequestSeq = 0;
+let activeRunsPollTimer: number | undefined;
+let activeRunsPollInFlight = false;
+let lastActiveRunsSignature = "";
+let renderedDraftRef: ModelFormDraft | null = null;
+let skipNextDraftSync = false;
 
 function esc(value: unknown): string {
   return String(value ?? "")
@@ -209,28 +256,65 @@ function formatDuration(ms?: number): string {
   return `${mins}m ${rem}s`;
 }
 
-function formatTokens(usage?: {
+interface TokenUsageDisplay {
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
   cachedInputTokens?: number;
+  cacheCreationInputTokens?: number;
   reasoningTokens?: number;
-}): string {
+  estimatedCostUsd?: number;
+}
+
+function formatTokenCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+}
+
+function formatCostUsd(usd?: number): string {
+  if (typeof usd !== "number" || !Number.isFinite(usd) || usd <= 0) return "—";
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(3)}`;
+}
+
+function formatTokens(usage?: TokenUsageDisplay): string {
   if (!usage) return "0 tok";
   const total = usage.totalTokens ?? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
-  const base = total >= 1000 ? `${(total / 1000).toFixed(1)}k tok` : `${total} tok`;
+  const base = `${formatTokenCount(total)} tok`;
   const parts: string[] = [base];
   const cached = usage.cachedInputTokens ?? 0;
+  const cacheCreate = usage.cacheCreationInputTokens ?? 0;
   const input = usage.inputTokens ?? 0;
   if (cached > 0 && input > 0) {
     const pct = Math.min(100, (cached / input) * 100).toFixed(0);
     parts.push(`缓存 ${pct}%`);
   }
+  if (cacheCreate > 0) {
+    parts.push(`写入缓存 ${formatTokenCount(cacheCreate)}`);
+  }
   if ((usage.reasoningTokens ?? 0) > 0) {
-    const r = usage.reasoningTokens!;
-    parts.push(`思考 ${r >= 1000 ? `${(r / 1000).toFixed(1)}k` : r}`);
+    parts.push(`思考 ${formatTokenCount(usage.reasoningTokens!)}`);
+  }
+  if (typeof usage.estimatedCostUsd === "number" && usage.estimatedCostUsd > 0) {
+    parts.push(formatCostUsd(usage.estimatedCostUsd));
   }
   return parts.join(" · ");
+}
+
+function formatTokensTooltip(usage?: TokenUsageDisplay): string {
+  if (!usage) return "";
+  const segs: string[] = [];
+  if (usage.inputTokens !== undefined) segs.push(`输入: ${usage.inputTokens}`);
+  if (usage.outputTokens !== undefined) segs.push(`输出: ${usage.outputTokens}`);
+  if ((usage.cachedInputTokens ?? 0) > 0) segs.push(`缓存命中: ${usage.cachedInputTokens}`);
+  if ((usage.cacheCreationInputTokens ?? 0) > 0) {
+    segs.push(`缓存写入: ${usage.cacheCreationInputTokens}`);
+  }
+  if ((usage.reasoningTokens ?? 0) > 0) segs.push(`思考: ${usage.reasoningTokens}`);
+  if (typeof usage.estimatedCostUsd === "number" && usage.estimatedCostUsd > 0) {
+    segs.push(`预估费用: ${formatCostUsd(usage.estimatedCostUsd)}`);
+  }
+  return segs.join(" | ");
 }
 
 function formatTime(iso?: string): string {
@@ -258,6 +342,30 @@ function statusBadgeClass(status: string): string {
   }
 }
 
+function renderToast(): void {
+  const toastRoot = document.getElementById("toast-root");
+  if (!toastRoot) return;
+  if (!state.toast) {
+    toastRoot.innerHTML = "";
+    return;
+  }
+  toastRoot.innerHTML = `
+    <div class="toast ${state.toast.tone}">
+      <span>${esc(state.toast.text)}</span>
+      <button type="button" class="toast-close" data-action="dismiss-toast" aria-label="关闭通知">&times;</button>
+    </div>
+  `;
+}
+
+function dismissToast(): void {
+  if (toastTimer !== undefined) {
+    window.clearTimeout(toastTimer);
+    toastTimer = undefined;
+  }
+  state.toast = null;
+  renderToast();
+}
+
 function showToast(tone: ToastState["tone"], text: string, durationMs = 4500): void {
   state.toast = { tone, text };
   if (toastTimer !== undefined) {
@@ -265,9 +373,10 @@ function showToast(tone: ToastState["tone"], text: string, durationMs = 4500): v
   }
   toastTimer = window.setTimeout(() => {
     state.toast = null;
-    render();
+    toastTimer = undefined;
+    renderToast();
   }, durationMs);
-  render();
+  renderToast();
 }
 
 function applyPanelState(payload: PanelStatePayload): void {
@@ -281,6 +390,10 @@ function applyPanelState(payload: PanelStatePayload): void {
   if (Array.isArray(payload.runs)) {
     state.runs = payload.runs;
   }
+  if (Array.isArray(payload.activeRuns)) {
+    state.activeRuns = payload.activeRuns;
+    lastActiveRunsSignature = JSON.stringify(payload.activeRuns);
+  }
   if (typeof payload.dataDir === "string") {
     state.dataDir = payload.dataDir;
   }
@@ -289,6 +402,109 @@ function applyPanelState(payload: PanelStatePayload): void {
   }
   if (payload.selectedRunId) {
     state.selectedRunId = payload.selectedRunId;
+  }
+  syncActiveRunsPolling();
+}
+
+function shouldPollActiveRuns(): boolean {
+  return state.connected && (state.activeRuns.length > 0 || state.inlineInFlight);
+}
+
+function syncActiveRunsPolling(): void {
+  if (shouldPollActiveRuns()) {
+    if (activeRunsPollTimer === undefined) {
+      activeRunsPollTimer = window.setInterval(() => {
+        void pollActiveRuns();
+      }, 2500);
+    }
+  } else if (activeRunsPollTimer !== undefined) {
+    window.clearInterval(activeRunsPollTimer);
+    activeRunsPollTimer = undefined;
+  }
+}
+
+function updateRunsTabLiveIndicator(): void {
+  const host = document.getElementById("runs-tab-live-slot");
+  if (!host) return;
+  host.innerHTML =
+    state.activeRuns.length > 0
+      ? `<span class="tab-live"><span class="live-dot"></span>${state.activeRuns.length}</span>`
+      : "";
+}
+
+async function pollActiveRuns(): Promise<void> {
+  if (!state.connected || activeRunsPollInFlight) return;
+  activeRunsPollInFlight = true;
+  const prevCount = state.activeRuns.length;
+  try {
+    const res = await app.callServerTool({
+      name: "app_list_active_runs",
+      arguments: {},
+    });
+    if (res.isError) return;
+    const data = extractStructured(res) as { activeRuns?: ActiveRunInfo[] } | null;
+    const nextRuns = Array.isArray(data?.activeRuns) ? data.activeRuns : [];
+    const activeIdSet = new Set(nextRuns.map((r) => r.runId));
+    state.cancellingRunIds = state.cancellingRunIds.filter((id) => activeIdSet.has(id));
+
+    const sig = JSON.stringify(nextRuns);
+    const changed = sig !== lastActiveRunsSignature;
+    state.activeRuns = nextRuns;
+    lastActiveRunsSignature = sig;
+
+    if (prevCount > 0 && nextRuns.length === 0 && state.mode === "panel" && !state.inlineInFlight) {
+      void fetchFullState(true);
+    }
+
+    if (changed) {
+      if (state.inlineInFlight) {
+        render();
+      } else if (state.mode === "panel") {
+        if (state.tab === "runs") {
+          render();
+        } else if (state.draft) {
+          // Avoid disrupting active form editing; update the live indicator in place
+          updateRunsTabLiveIndicator();
+        } else {
+          render();
+        }
+      }
+    }
+  } catch {
+    // Transient polling errors should stay silent
+  } finally {
+    activeRunsPollInFlight = false;
+    syncActiveRunsPolling();
+  }
+}
+
+async function cancelRunById(runId: string): Promise<void> {
+  if (!runId || state.cancellingRunIds.includes(runId)) return;
+  state.cancellingRunIds = [...state.cancellingRunIds, runId];
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_cancel_run",
+      arguments: { runId },
+    });
+    if (res.isError) {
+      state.cancellingRunIds = state.cancellingRunIds.filter((id) => id !== runId);
+      showToast("error", extractErrorText(res, `停止运行 ${runId} 失败。`));
+      render();
+      return;
+    }
+    const data = extractStructured(res) as { ok?: boolean; cancelled?: boolean } | null;
+    if (data?.cancelled) {
+      showToast("info", `已请求停止运行 ${runId}…`);
+    } else {
+      state.cancellingRunIds = state.cancellingRunIds.filter((id) => id !== runId);
+      showToast("info", `运行 ${runId} 已结束或不在执行中。`);
+    }
+    void pollActiveRuns();
+  } catch (err) {
+    state.cancellingRunIds = state.cancellingRunIds.filter((id) => id !== runId);
+    showToast("error", err instanceof Error ? err.message : String(err));
+    render();
   }
 }
 
@@ -357,6 +573,7 @@ async function fetchFullState(silent = false): Promise<void> {
 }
 
 async function loadRunDetail(runId: string): Promise<void> {
+  const seq = ++runDetailRequestSeq;
   state.selectedRunId = runId;
   state.loadingRunDetail = true;
   render();
@@ -365,19 +582,90 @@ async function loadRunDetail(runId: string): Promise<void> {
       name: "app_get_run_detail",
       arguments: { runId },
     });
+    if (seq !== runDetailRequestSeq) return;
     if (res.isError) {
       showToast("error", extractErrorText(res, `加载运行记录 ${runId} 失败。`));
       return;
     }
     const data = extractStructured(res) as { run?: WorkerRunResult | null; error?: string } | null;
+    if (seq !== runDetailRequestSeq) return;
     state.selectedRunDetail = data?.run ?? null;
     if (data?.error) {
       showToast("error", data.error);
     }
   } catch (err) {
+    if (seq !== runDetailRequestSeq) return;
     showToast("error", err instanceof Error ? err.message : String(err));
   } finally {
-    state.loadingRunDetail = false;
+    if (seq === runDetailRequestSeq) {
+      state.loadingRunDetail = false;
+      render();
+    }
+  }
+}
+
+async function loadUsageStats(sinceDays: number | undefined = state.usageSinceDays): Promise<void> {
+  const seq = ++usageStatsRequestSeq;
+  state.usageSinceDays = sinceDays;
+  state.loadingUsageStats = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_get_usage_stats",
+      arguments: sinceDays !== undefined ? { sinceDays } : {},
+    });
+    if (seq !== usageStatsRequestSeq) return;
+    if (res.isError) {
+      showToast("error", extractErrorText(res, "加载用量统计失败。"));
+      return;
+    }
+    const data = extractStructured(res) as { usage?: UsageReport } | null;
+    if (seq !== usageStatsRequestSeq) return;
+    if (data?.usage) {
+      state.usageStats = data.usage;
+    }
+  } catch (err) {
+    if (seq !== usageStatsRequestSeq) return;
+    showToast("error", err instanceof Error ? err.message : String(err));
+  } finally {
+    if (seq === usageStatsRequestSeq) {
+      state.loadingUsageStats = false;
+      render();
+    }
+  }
+}
+
+async function runDoctorCheck(probeNetwork = false): Promise<void> {
+  if (state.runningDoctor) return;
+  state.runningDoctor = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_run_doctor",
+      arguments: probeNetwork ? { probeNetwork: true } : {},
+    });
+    if (res.isError) {
+      showToast("error", extractErrorText(res, "环境自检失败。"));
+      return;
+    }
+    const data = extractStructured(res) as { report?: DoctorReport } | null;
+    if (data?.report) {
+      state.doctorReport = data.report;
+      const fails = data.report.checks.filter((c) => c.status === "fail").length;
+      const warns = data.report.checks.filter((c) => c.status === "warn").length;
+      showToast(
+        data.report.ok ? "success" : "error",
+        data.report.ok
+          ? warns > 0
+            ? `自检通过（${warns} 项提醒）`
+            : "自检全部通过"
+          : `自检发现 ${fails} 项异常，${warns} 项提醒`,
+      );
+    }
+  } catch (err) {
+    showToast("error", err instanceof Error ? err.message : String(err));
+  } finally {
+    state.runningDoctor = false;
     render();
   }
 }
@@ -791,13 +1079,20 @@ function createDraftFromPreset(preset?: ModelPreset): ModelFormDraft {
     maxSteps: p?.maxSteps !== undefined ? String(p.maxSteps) : "20",
     temperature: p?.temperature !== undefined ? String(p.temperature) : "0.2",
     maxTokens: p?.maxTokens !== undefined ? String(p.maxTokens) : "32768",
+    contextWindow: p?.contextWindow !== undefined ? String(p.contextWindow) : "",
+    priceInputPer1M: p?.pricing?.inputPer1M !== undefined ? String(p.pricing.inputPer1M) : "",
+    priceOutputPer1M: p?.pricing?.outputPer1M !== undefined ? String(p.pricing.outputPer1M) : "",
+    priceCachedInputPer1M:
+      p?.pricing?.cachedInputPer1M !== undefined ? String(p.pricing.cachedInputPer1M) : "",
+    priceCacheWritePer1M:
+      p?.pricing?.cacheWritePer1M !== undefined ? String(p.pricing.cacheWritePer1M) : "",
     timeoutMs: p?.timeoutMs !== undefined ? String(p.timeoutMs) : "120000",
     reasoningEffort: p?.reasoningEffort ?? "",
     systemOneDialect: p?.systemOneDialect ?? "auto",
     cliPreset: p?.cliBridge?.preset ?? "claude",
     cliCommand: p?.cliBridge?.command ?? "claude",
-    cliArgs: p?.cliBridge?.args?.join(" ") ?? "-p {{prompt}} --output-format text",
-    cliPromptMode: p?.cliBridge?.promptMode ?? "arg",
+    cliArgs: p?.cliBridge?.args?.join(" ") ?? "-p --output-format text",
+    cliPromptMode: p?.cliBridge?.promptMode ?? "stdin",
     systemPrompt: p?.systemPrompt ?? "",
     description: p?.description ?? "",
     setAsDefault: Object.keys(state.config.models).length === 0,
@@ -822,6 +1117,19 @@ function createDraftFromExisting(profile: MaskedModelProfile): ModelFormDraft {
     maxSteps: profile.maxSteps !== undefined ? String(profile.maxSteps) : "",
     temperature: profile.temperature !== undefined ? String(profile.temperature) : "",
     maxTokens: profile.maxTokens !== undefined ? String(profile.maxTokens) : "",
+    contextWindow: profile.contextWindow !== undefined ? String(profile.contextWindow) : "",
+    priceInputPer1M:
+      profile.pricing?.inputPer1M !== undefined ? String(profile.pricing.inputPer1M) : "",
+    priceOutputPer1M:
+      profile.pricing?.outputPer1M !== undefined ? String(profile.pricing.outputPer1M) : "",
+    priceCachedInputPer1M:
+      profile.pricing?.cachedInputPer1M !== undefined
+        ? String(profile.pricing.cachedInputPer1M)
+        : "",
+    priceCacheWritePer1M:
+      profile.pricing?.cacheWritePer1M !== undefined
+        ? String(profile.pricing.cacheWritePer1M)
+        : "",
     timeoutMs: profile.timeoutMs !== undefined ? String(profile.timeoutMs) : "",
     reasoningEffort: profile.reasoningEffort ?? "",
     supportedThinkingLevels:
@@ -832,7 +1140,7 @@ function createDraftFromExisting(profile: MaskedModelProfile): ModelFormDraft {
     cliPreset: profile.cliBridge?.preset ?? "custom",
     cliCommand: profile.cliBridge?.command ?? "",
     cliArgs: profile.cliBridge?.args?.join(" ") ?? "",
-    cliPromptMode: profile.cliBridge?.promptMode ?? "arg",
+    cliPromptMode: profile.cliBridge ? (profile.cliBridge.promptMode ?? "arg") : "stdin",
     systemPrompt: profile.systemPrompt ?? "",
     description: profile.description ?? "",
     setAsDefault: state.config.defaultModel === profile.name,
@@ -894,6 +1202,28 @@ async function saveDraftModel(form: HTMLFormElement): Promise<void> {
 
   const maxTokens = num("maxTokens");
   if (maxTokens !== undefined) argsPayload.maxTokens = maxTokens;
+
+  const contextWindow = num("contextWindow");
+  if (contextWindow !== undefined && contextWindow > 0) {
+    argsPayload.contextWindow = Math.round(contextWindow);
+  }
+
+  const priceInputPer1M = num("priceInputPer1M");
+  const priceOutputPer1M = num("priceOutputPer1M");
+  const priceCachedInputPer1M = num("priceCachedInputPer1M");
+  const priceCacheWritePer1M = num("priceCacheWritePer1M");
+  const pricing: ModelPricing = {};
+  if (priceInputPer1M !== undefined && priceInputPer1M >= 0) pricing.inputPer1M = priceInputPer1M;
+  if (priceOutputPer1M !== undefined && priceOutputPer1M >= 0) pricing.outputPer1M = priceOutputPer1M;
+  if (priceCachedInputPer1M !== undefined && priceCachedInputPer1M >= 0) {
+    pricing.cachedInputPer1M = priceCachedInputPer1M;
+  }
+  if (priceCacheWritePer1M !== undefined && priceCacheWritePer1M >= 0) {
+    pricing.cacheWritePer1M = priceCacheWritePer1M;
+  }
+  if (Object.keys(pricing).length > 0) {
+    argsPayload.pricing = pricing;
+  }
 
   const timeoutMs = num("timeoutMs");
   if (timeoutMs !== undefined) argsPayload.timeoutMs = timeoutMs;
@@ -1095,7 +1425,7 @@ function renderInlineDispatchCard(run: WorkerRunResult): string {
       <div class="run-meta-row">
         <span>步数: ${run.totalSteps}</span>
         <span>耗时: ${esc(formatDuration(run.durationMs))}</span>
-        <span>用量: ${esc(formatTokens(run.usage))}</span>
+        <span title="${esc(formatTokensTooltip(run.usage))}">用量: ${esc(formatTokens(run.usage))}</span>
         <span>策略: ${esc(run.policy)}</span>
         <span>运行 ID: ${esc(run.runId)}</span>
       </div>
@@ -1170,6 +1500,7 @@ function renderInlineParallelCard(parallel: ParallelRunResult): string {
             <div class="run-meta-row">
               <span>${esc(r.model)}</span>
               <span>${esc(formatDuration(r.durationMs))}</span>
+              <span title="${esc(formatTokensTooltip(r.usage))}">${esc(formatTokens(r.usage))}</span>
               <span>${r.filesChanged.length} 个文件</span>
             </div>
             <p class="card-desc">${esc(r.summary || r.error || "（无摘要）")}</p>
@@ -1387,6 +1718,11 @@ function renderModelEditor(draft: ModelFormDraft): string {
           </div>
 
           <div class="field">
+            <label for="f-contextWindow">上下文窗口 Context Window</label>
+            <input id="f-contextWindow" name="contextWindow" type="number" min="1024" step="1024" value="${esc(draft.contextWindow)}" placeholder="128000" />
+          </div>
+
+          <div class="field">
             <label for="f-timeoutMs">超时时间 (ms)</label>
             <input id="f-timeoutMs" name="timeoutMs" type="number" min="1000" value="${esc(draft.timeoutMs)}" />
           </div>
@@ -1480,11 +1816,42 @@ function renderModelEditor(draft: ModelFormDraft): string {
             </div>
             <div class="field full">
               <label for="f-cliArgs">CLI 参数（空格分隔）</label>
-              <input id="f-cliArgs" name="cliArgs" value="${esc(draft.cliArgs)}" placeholder="-p {{prompt}} --output-format text" />
+              <input id="f-cliArgs" name="cliArgs" value="${esc(draft.cliArgs)}" placeholder="-p --output-format text" />
             </div>
           `
               : ""
           }
+
+          <div class="field full">
+            <details class="pricing-details" ${
+              draft.priceInputPer1M ||
+              draft.priceOutputPer1M ||
+              draft.priceCachedInputPer1M ||
+              draft.priceCacheWritePer1M
+                ? "open"
+                : ""
+            }>
+              <summary>费用单价配置（可选，USD / 1M tokens，用于预算与成本估算）</summary>
+              <div class="form-grid pricing-grid">
+                <div class="field">
+                  <label for="f-priceInputPer1M">输入单价 ($/1M)</label>
+                  <input id="f-priceInputPer1M" name="priceInputPer1M" type="number" min="0" step="0.01" value="${esc(draft.priceInputPer1M)}" placeholder="3.00" />
+                </div>
+                <div class="field">
+                  <label for="f-priceOutputPer1M">输出单价 ($/1M)</label>
+                  <input id="f-priceOutputPer1M" name="priceOutputPer1M" type="number" min="0" step="0.01" value="${esc(draft.priceOutputPer1M)}" placeholder="15.00" />
+                </div>
+                <div class="field">
+                  <label for="f-priceCachedInputPer1M">缓存命中 ($/1M)</label>
+                  <input id="f-priceCachedInputPer1M" name="priceCachedInputPer1M" type="number" min="0" step="0.01" value="${esc(draft.priceCachedInputPer1M)}" placeholder="默认 0.1x 输入" />
+                </div>
+                <div class="field">
+                  <label for="f-priceCacheWritePer1M">缓存写入 ($/1M)</label>
+                  <input id="f-priceCacheWritePer1M" name="priceCacheWritePer1M" type="number" min="0" step="0.01" value="${esc(draft.priceCacheWritePer1M)}" placeholder="默认 1.25x 输入" />
+                </div>
+              </div>
+            </details>
+          </div>
 
           <div class="field full">
             <label for="f-description">备注说明</label>
@@ -2142,7 +2509,7 @@ function renderModelsTab(): string {
                   <span class="kv-key">密钥</span>
                   <span class="kv-val">${esc(keyDisplay)}</span>
                   <span class="kv-key">策略</span>
-                  <span class="kv-val">${esc(m.toolPolicy ?? "workspace-write")}${m.maxSteps ? ` · 最多 ${m.maxSteps} 步` : ""}</span>
+                  <span class="kv-val">${esc(m.toolPolicy ?? "workspace-write")}${m.maxSteps ? ` · 最多 ${m.maxSteps} 步` : ""}${m.contextWindow ? ` · ${formatTokenCount(m.contextWindow)} ctx` : ""}</span>
                 </div>
 
                 ${m.description ? `<p class="card-desc">${esc(m.description)}</p>` : ""}
@@ -2179,11 +2546,295 @@ function renderModelsTab(): string {
   `;
 }
 
+function renderActiveRunsBanner(runs: ActiveRunInfo[], title = "正在执行中的任务"): string {
+  if (runs.length === 0) return "";
+  const now = Date.now();
+  return `
+    <section class="active-runs" aria-label="${esc(title)}">
+      <div class="active-runs-head">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span>${esc(title)} (${runs.length})</span>
+      </div>
+      ${runs
+        .map((r) => {
+          const cancelling = state.cancellingRunIds.includes(r.runId);
+          const startedMs = Date.parse(r.startedAt);
+          const elapsed = Number.isNaN(startedMs) ? undefined : Math.max(0, now - startedMs);
+          const maxSteps = Math.max(1, r.maxSteps || 20);
+          const pct = Math.max(4, Math.min(100, Math.round((r.currentStep / maxSteps) * 100)));
+          const displayName = r.label ? `${r.label} (${r.model})` : r.model;
+          return `
+            <div class="active-run">
+              <div class="active-run-title">
+                <span class="spinner" aria-hidden="true"></span>
+                <span class="alias-name">${esc(displayName)}</span>
+                <span class="badge badge-info">步骤 ${r.currentStep}/${maxSteps}</span>
+              </div>
+              <button
+                type="button"
+                class="btn btn-danger btn-sm"
+                data-action="cancel-run"
+                data-run-id="${esc(r.runId)}"
+                ${cancelling ? "disabled" : ""}
+              >
+                ${cancelling ? "停止中…" : "停止"}
+              </button>
+              <div class="progress-track" aria-hidden="true">
+                <div class="progress-fill" style="width:${pct}%"></div>
+              </div>
+              <div class="active-run-task" title="${esc(r.task)}">${esc(r.task)}</div>
+              <div class="active-run-meta">
+                <span>耗时 ${esc(formatDuration(elapsed))}</span>
+                <span>${esc(formatTokens({ totalTokens: r.totalTokens }))}</span>
+                ${r.lastTool ? `<span>工具: ${esc(r.lastTool)}</span>` : ""}
+                <span>${esc(r.runId)}</span>
+              </div>
+              ${
+                r.lastEventText
+                  ? `<div class="active-run-last" title="${esc(r.lastEventText)}">${esc(r.lastEventText)}</div>`
+                  : ""
+              }
+            </div>
+          `;
+        })
+        .join("")}
+    </section>
+  `;
+}
+
+function renderInlineLoadingCard(): string {
+  const input = state.pendingToolInput ?? {};
+  const rawTasks = Array.isArray(input.tasks)
+    ? (input.tasks as Array<{ model?: string; label?: string; task?: string }>)
+    : null;
+
+  if (rawTasks) {
+    const preview = rawTasks
+      .slice(0, 6)
+      .map((t, idx) => {
+        const name = t.label ? `${t.label} (${t.model ?? "?"})` : t.model ?? `任务 ${idx + 1}`;
+        return `<span class="chip" title="${esc(t.task ?? "")}">${esc(name)}</span>`;
+      })
+      .join("");
+    return `
+      <div class="inline-card pending-card">
+        <div class="pending-head">
+          <span class="brand-mark">mg</span>
+          <div class="spinner" aria-hidden="true"></div>
+          <span>并发派单执行中（${rawTasks.length} 个任务）…</span>
+        </div>
+        <div class="chips">${preview}${rawTasks.length > 6 ? `<span class="chip">+${rawTasks.length - 6}</span>` : ""}</div>
+        ${
+          state.activeRuns.length > 0
+            ? renderActiveRunsBanner(state.activeRuns, "实时执行进度")
+            : `<div class="muted">正在启动工作协程，稍候将显示实时步骤与停止控制…</div>`
+        }
+      </div>
+    `;
+  }
+
+  const model = typeof input.model === "string" ? input.model : "worker";
+  const label = typeof input.label === "string" && input.label.trim() ? input.label.trim() : "";
+  const task = typeof input.task === "string" ? input.task : "";
+  const policy = typeof input.policy === "string" ? input.policy : "";
+  const maxSteps = typeof input.maxSteps === "number" ? input.maxSteps : undefined;
+  const heading = label ? `${label} (${model})` : model;
+
+  return `
+    <div class="inline-card pending-card">
+      <div class="pending-head">
+        <span class="brand-mark">mg</span>
+        <div class="spinner" aria-hidden="true"></div>
+        <span class="alias-name">${esc(heading)}</span>
+        <span class="badge badge-info">执行中</span>
+        ${policy ? `<span class="badge">${esc(policy)}</span>` : ""}
+        ${maxSteps ? `<span class="badge">上限 ${maxSteps} 步</span>` : ""}
+      </div>
+      ${task ? `<div class="pending-task">${esc(task)}</div>` : ""}
+      ${
+        state.activeRuns.length > 0
+          ? renderActiveRunsBanner(state.activeRuns, "实时执行进度")
+          : `<div class="muted">正在等待模型响应首步…</div>`
+      }
+    </div>
+  `;
+}
+
+function renderDoctorCard(): string {
+  if (!state.doctorReport && !state.runningDoctor) return "";
+  if (state.runningDoctor && !state.doctorReport) {
+    return `
+      <section class="doctor-card" aria-label="环境自检结果">
+        <div class="doctor-head">
+          <div class="badges">
+            <span class="spinner" aria-hidden="true"></span>
+            <span class="section-title">正在运行环境自检…</span>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+  const report = state.doctorReport!;
+  const badgeFor = (status: "pass" | "warn" | "fail"): { cls: string; text: string } => {
+    if (status === "pass") return { cls: "badge-success", text: "PASS" };
+    if (status === "warn") return { cls: "badge-warning", text: "WARN" };
+    return { cls: "badge-danger", text: "FAIL" };
+  };
+
+  return `
+    <section class="doctor-card" aria-label="环境自检结果">
+      <div class="doctor-head">
+        <div class="badges">
+          <span class="section-title">环境自检 (Doctor)</span>
+          <span class="badge ${report.ok ? "badge-success" : "badge-danger"}">${report.ok ? "通过" : "存在异常"}</span>
+          <span class="badge">Node ${esc(report.nodeVersion)}</span>
+        </div>
+        <div class="card-actions">
+          <button type="button" class="btn btn-sm" data-action="run-doctor-probe" ${state.runningDoctor ? "disabled" : ""}>
+            ${state.runningDoctor ? "检测中…" : "附加联网探测"}
+          </button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-doctor">关闭</button>
+        </div>
+      </div>
+      <div class="doctor-paths">
+        <span title="${esc(report.dataDir)}">dataDir: ${esc(report.dataDir)}</span>
+        <span title="${esc(report.pluginDir)}">pluginDir: ${esc(report.pluginDir)}</span>
+      </div>
+      <div class="doctor-checks">
+        ${report.checks
+          .map((item) => {
+            const b = badgeFor(item.status);
+            return `
+              <div class="doctor-row">
+                <span class="badge ${b.cls}">${b.text}</span>
+                <div class="doctor-row-body">
+                  <div class="doctor-row-main">
+                    <strong>${esc(item.label)}</strong>
+                    <span class="doctor-detail">${esc(item.detail)}</span>
+                  </div>
+                  ${item.fixHint ? `<div class="doctor-hint">建议：${esc(item.fixHint)}</div>` : ""}
+                </div>
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+    </section>
+  `;
+}
+
+function renderUsageStatsCard(): string {
+  const ranges: Array<{ key: string; label: string; days: number | undefined }> = [
+    { key: "7", label: "7天", days: 7 },
+    { key: "30", label: "30天", days: 30 },
+    { key: "all", label: "全部", days: undefined },
+  ];
+  const stats = state.usageStats;
+  const totals: UsageBucket | undefined = stats?.totals;
+
+  return `
+    <section class="usage-card" aria-label="用量与缓存统计">
+      <div class="usage-head">
+        <div class="badges">
+          <span class="section-title">用量与缓存统计</span>
+          ${state.loadingUsageStats ? `<span class="spinner" aria-hidden="true"></span>` : ""}
+        </div>
+        <div class="usage-range-group" role="group" aria-label="统计时间范围">
+          ${ranges
+            .map((r) => {
+              const active = state.usageSinceDays === r.days;
+              return `
+                <button
+                  type="button"
+                  class="btn btn-sm ${active ? "btn-primary" : "btn-ghost"}"
+                  data-action="usage-range"
+                  data-days="${r.key}"
+                  aria-pressed="${active ? "true" : "false"}"
+                >${r.label}</button>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+      ${
+        !stats || !totals
+          ? `<div class="muted">${state.loadingUsageStats ? "正在汇总近期运行用量…" : "暂无统计数据。"}</div>`
+          : `
+        <div class="usage-kpis">
+          <div class="usage-kpi">
+            <span class="kv-key">运行次数</span>
+            <strong class="usage-kpi-val">${totals.runs} <span class="muted">(${totals.completed} 成功)</span></strong>
+          </div>
+          <div class="usage-kpi">
+            <span class="kv-key">总 Token</span>
+            <strong class="usage-kpi-val" title="输入 ${totals.inputTokens} / 输出 ${totals.outputTokens}">${esc(formatTokenCount(totals.totalTokens))}</strong>
+          </div>
+          <div class="usage-kpi">
+            <span class="kv-key">缓存命中率</span>
+            <strong class="usage-kpi-val" title="缓存命中 ${totals.cachedInputTokens} / 写入 ${totals.cacheCreationInputTokens}">${totals.cacheHitRate.toFixed(1)}%</strong>
+          </div>
+          <div class="usage-kpi">
+            <span class="kv-key">延迟 p50 / p95</span>
+            <strong class="usage-kpi-val">${esc(formatDuration(totals.p50DurationMs))} / ${esc(formatDuration(totals.p95DurationMs))}</strong>
+          </div>
+          <div class="usage-kpi">
+            <span class="kv-key">预估费用</span>
+            <strong class="usage-kpi-val">${esc(formatCostUsd(totals.estimatedCostUsd))}</strong>
+          </div>
+        </div>
+        ${
+          stats.byModel.length > 0
+            ? `
+          <div class="usage-table-wrap">
+            <table class="usage-table">
+              <thead>
+                <tr>
+                  <th>模型</th>
+                  <th>次数</th>
+                  <th>Token</th>
+                  <th>缓存命中</th>
+                  <th>p50 / p95</th>
+                  <th>预估费用</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${stats.byModel
+                  .slice(0, 8)
+                  .map(
+                    (row) => `
+                  <tr>
+                    <td class="mono">${esc(row.key)}</td>
+                    <td class="mono">${row.runs} <span class="muted">(${row.completed}/${row.failed})</span></td>
+                    <td class="mono" title="输入 ${row.inputTokens} / 输出 ${row.outputTokens}">${esc(formatTokenCount(row.totalTokens))}</td>
+                    <td class="mono">${row.cacheHitRate.toFixed(1)}%</td>
+                    <td class="mono">${esc(formatDuration(row.p50DurationMs))} / ${esc(formatDuration(row.p95DurationMs))}</td>
+                    <td class="mono">${esc(formatCostUsd(row.estimatedCostUsd))}</td>
+                  </tr>
+                `,
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        `
+            : ""
+        }
+      `
+      }
+    </section>
+  `;
+}
+
 function renderRunsTab(): string {
+  const activeHtml = renderActiveRunsBanner(state.activeRuns);
+  const usageHtml = renderUsageStatsCard();
+
   if (state.runs.length === 0) {
     return `
+      ${activeHtml}
+      ${usageHtml}
       <div class="empty-state">
-        <strong>暂无模型运行记录</strong>
+        <strong>${state.activeRuns.length > 0 ? "尚无已完成的历史运行记录" : "暂无模型运行记录"}</strong>
         <p>在对话中使用 <code>/mg-swarm</code>、<code>@slow</code> / <code>@smol</code> 或自然语言（如「交给外部模型」）派发任务后，可在此查看执行记录与步骤轨迹。</p>
       </div>
     `;
@@ -2192,6 +2843,8 @@ function renderRunsTab(): string {
   const detail = state.selectedRunDetail;
 
   return `
+    ${activeHtml}
+    ${usageHtml}
     <div class="runs-layout">
       <div class="run-list">
         ${state.runs
@@ -2211,7 +2864,7 @@ function renderRunsTab(): string {
             <div class="run-meta-row">
               <span>${esc(PROTOCOL_LABELS[r.protocol] ?? r.protocol)}</span>
               <span>${esc(formatDuration(r.durationMs))}</span>
-              <span>${esc(formatTokens(r.usage))}</span>
+              <span title="${esc(formatTokensTooltip(r.usage))}">${esc(formatTokens(r.usage))}</span>
               <span>${r.filesChanged.length} 个文件</span>
             </div>
           </button>
@@ -2242,7 +2895,7 @@ function renderRunsTab(): string {
             <span class="kv-key">会话 ID</span><span class="kv-val">${esc(detail.sessionId)}</span>
             <span class="kv-key">模型 ID</span><span class="kv-val">${esc(detail.modelId)}</span>
             <span class="kv-key">工作目录</span><span class="kv-val" title="${esc(detail.cwd)}">${esc(detail.cwd)}</span>
-            <span class="kv-key">统计</span><span class="kv-val">${detail.totalSteps} 步 · ${esc(formatDuration(detail.durationMs))} · ${esc(formatTokens(detail.usage))} · 策略=${esc(detail.policy)}</span>
+            <span class="kv-key">统计</span><span class="kv-val" title="${esc(formatTokensTooltip(detail.usage))}">${detail.totalSteps} 步 · ${esc(formatDuration(detail.durationMs))} · ${esc(formatTokens(detail.usage))} · 策略=${esc(detail.policy)}</span>
             ${
               detail.fallbacks && detail.fallbacks.length > 0
                 ? `<span class="kv-key">回退记录</span><span class="kv-val">${esc(detail.fallbacks.join(" ; "))}</span>`
@@ -2306,34 +2959,77 @@ function renderRunsTab(): string {
   `;
 }
 
+function finishRender(
+  activeId: string | null,
+  selStart: number | null,
+  selEnd: number | null,
+): void {
+  renderedDraftRef = state.draft && document.getElementById("model-form") ? state.draft : null;
+  if (!activeId) return;
+  const restored = document.getElementById(activeId);
+  if (!(restored instanceof HTMLElement)) return;
+  restored.focus({ preventScroll: true });
+  if (
+    (restored instanceof HTMLInputElement || restored instanceof HTMLTextAreaElement) &&
+    selStart !== null &&
+    selEnd !== null
+  ) {
+    try {
+      restored.setSelectionRange(selStart, selEnd);
+    } catch {
+      // Non-text inputs (number, checkbox, etc.) do not support setSelectionRange
+    }
+  }
+}
+
 function render(): void {
   const root = document.getElementById("root");
   if (!root) return;
 
+  if (state.draft && renderedDraftRef === state.draft && !skipNextDraftSync) {
+    syncDraftFromDom();
+  }
+  skipNextDraftSync = false;
+
+  const activeEl = document.activeElement as HTMLElement | null;
+  const activeId = activeEl && root.contains(activeEl) && activeEl.id ? activeEl.id : null;
+  const selStart =
+    activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement
+      ? activeEl.selectionStart
+      : null;
+  const selEnd =
+    activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement
+      ? activeEl.selectionEnd
+      : null;
+
   if (state.mode === "inline_dispatch" && state.inlineRun) {
     root.className = "app-shell compact-mode";
-    root.innerHTML = `
-      ${state.toast ? `<div class="toast ${state.toast.tone}"><span>${esc(state.toast.text)}</span></div>` : ""}
-      ${renderInlineDispatchCard(state.inlineRun)}
-    `;
+    root.innerHTML = renderInlineDispatchCard(state.inlineRun);
+    finishRender(null, null, null);
     return;
   }
 
   if (state.mode === "inline_parallel" && state.inlineParallel) {
     root.className = "app-shell compact-mode";
-    root.innerHTML = `
-      ${state.toast ? `<div class="toast ${state.toast.tone}"><span>${esc(state.toast.text)}</span></div>` : ""}
-      ${renderInlineParallelCard(state.inlineParallel)}
-    `;
+    root.innerHTML = renderInlineParallelCard(state.inlineParallel);
+    finishRender(null, null, null);
+    return;
+  }
+
+  if (state.inlineInFlight && state.pendingToolInput) {
+    root.className = "app-shell compact-mode";
+    root.innerHTML = renderInlineLoadingCard();
+    finishRender(null, null, null);
     return;
   }
 
   root.className = "app-shell";
   const modelCount = Object.keys(state.config.models).length;
   const runCount = state.runs.length;
+  const activeCount = state.activeRuns.length;
 
   let bodyHtml = "";
-  if (state.loading && modelCount === 0 && runCount === 0) {
+  if (state.loading && modelCount === 0 && runCount === 0 && activeCount === 0) {
     bodyHtml = `<div class="boot-state"><div class="spinner"></div><span>正在加载 agy-mg 配置…</span></div>`;
   } else if (state.tab === "runs") {
     bodyHtml = renderRunsTab();
@@ -2351,25 +3047,54 @@ function render(): void {
         </div>
       </div>
 
-      <nav class="tabs" role="tablist">
-        <button type="button" class="tab-btn ${state.tab === "models" ? "active" : ""}" data-action="tab" data-tab="models">
+      <nav class="tabs" role="tablist" aria-label="控制台视图">
+        <button
+          id="tab-models"
+          type="button"
+          role="tab"
+          aria-selected="${state.tab === "models" ? "true" : "false"}"
+          tabindex="${state.tab === "models" ? "0" : "-1"}"
+          class="tab-btn ${state.tab === "models" ? "active" : ""}"
+          data-action="tab"
+          data-tab="models"
+        >
           模型管理 <span class="tab-count">${modelCount}</span>
         </button>
-        <button type="button" class="tab-btn ${state.tab === "runs" ? "active" : ""}" data-action="tab" data-tab="runs">
+        <button
+          id="tab-runs"
+          type="button"
+          role="tab"
+          aria-selected="${state.tab === "runs" ? "true" : "false"}"
+          tabindex="${state.tab === "runs" ? "0" : "-1"}"
+          class="tab-btn ${state.tab === "runs" ? "active" : ""}"
+          data-action="tab"
+          data-tab="runs"
+        >
           运行记录 <span class="tab-count">${runCount}</span>
+          <span id="runs-tab-live-slot">${
+            activeCount > 0
+              ? `<span class="tab-live"><span class="live-dot"></span>${activeCount}</span>`
+              : ""
+          }</span>
         </button>
       </nav>
 
       <div class="topbar-actions">
+        <button type="button" class="btn btn-sm" data-action="run-doctor" ${state.runningDoctor ? "disabled" : ""}>
+          ${state.runningDoctor ? "自检中…" : "自检"}
+        </button>
         <button type="button" class="btn btn-sm" data-action="refresh" ${state.loading ? "disabled" : ""}>
           ${state.loading ? "刷新中…" : "刷新"}
         </button>
       </div>
     </header>
 
-    ${state.toast ? `<div class="toast ${state.toast.tone}"><span>${esc(state.toast.text)}</span></div>` : ""}
-    <main>${bodyHtml}</main>
+    <main role="tabpanel" aria-labelledby="tab-${state.tab}">
+      ${renderDoctorCard()}
+      ${bodyHtml}
+    </main>
   `;
+  finishRender(activeId, selStart, selEnd);
 }
 
 // ============================================================================
@@ -2393,6 +3118,15 @@ function syncDraftFromDom(): void {
   state.draft.maxSteps = str("maxSteps");
   state.draft.temperature = str("temperature");
   state.draft.maxTokens = str("maxTokens");
+  if (fd.has("contextWindow")) state.draft.contextWindow = str("contextWindow");
+  if (fd.has("priceInputPer1M")) state.draft.priceInputPer1M = str("priceInputPer1M");
+  if (fd.has("priceOutputPer1M")) state.draft.priceOutputPer1M = str("priceOutputPer1M");
+  if (fd.has("priceCachedInputPer1M")) {
+    state.draft.priceCachedInputPer1M = str("priceCachedInputPer1M");
+  }
+  if (fd.has("priceCacheWritePer1M")) {
+    state.draft.priceCacheWritePer1M = str("priceCacheWritePer1M");
+  }
   state.draft.timeoutMs = str("timeoutMs");
   state.draft.reasoningEffort = str("reasoningEffort");
   if (fd.has("systemOneDialect")) {
@@ -2417,19 +3151,52 @@ document.addEventListener("click", (ev) => {
   const action = target.dataset.action;
 
   switch (action) {
+    case "dismiss-toast":
+      dismissToast();
+      break;
+    case "run-doctor":
+      void runDoctorCheck(false);
+      break;
+    case "run-doctor-probe":
+      void runDoctorCheck(true);
+      break;
+    case "dismiss-doctor":
+      state.doctorReport = null;
+      render();
+      break;
+    case "usage-range": {
+      const raw = target.dataset.days;
+      const days = raw === "all" || !raw ? undefined : Number(raw);
+      void loadUsageStats(Number.isFinite(days) ? days : undefined);
+      break;
+    }
+    case "cancel-run": {
+      const runId = target.dataset.runId;
+      if (runId) void cancelRunById(runId);
+      break;
+    }
     case "tab": {
       const next = target.dataset.tab as TabId | undefined;
       if (next) {
         state.tab = next;
         render();
-        if (next === "runs" && state.runs.length > 0 && !state.selectedRunDetail) {
-          void loadRunDetail(state.selectedRunId ?? state.runs[0].runId);
+        if (next === "runs") {
+          void pollActiveRuns();
+          if (!state.usageStats) {
+            void loadUsageStats(state.usageSinceDays);
+          }
+          if (state.runs.length > 0 && !state.selectedRunDetail) {
+            void loadRunDetail(state.selectedRunId ?? state.runs[0].runId);
+          }
         }
       }
       break;
     }
     case "refresh":
       void fetchFullState(false);
+      if (state.tab === "runs") {
+        void loadUsageStats(state.usageSinceDays);
+      }
       break;
     case "new-model": {
       const defaultPreset = state.presets.find((p) => p.id === "openai") ?? state.presets[0];
@@ -2591,6 +3358,26 @@ document.addEventListener("click", (ev) => {
         } else {
           state.draft.supportedThinkingLevels = undefined;
         }
+        if (matched?.contextWindow !== undefined) {
+          state.draft.contextWindow = String(matched.contextWindow);
+        }
+        if (matched?.maxOutputTokens !== undefined && !state.draft.maxTokens) {
+          state.draft.maxTokens = String(matched.maxOutputTokens);
+        }
+        if (matched?.pricing) {
+          if (matched.pricing.inputPer1M !== undefined) {
+            state.draft.priceInputPer1M = String(matched.pricing.inputPer1M);
+          }
+          if (matched.pricing.outputPer1M !== undefined) {
+            state.draft.priceOutputPer1M = String(matched.pricing.outputPer1M);
+          }
+          if (matched.pricing.cachedInputPer1M !== undefined) {
+            state.draft.priceCachedInputPer1M = String(matched.pricing.cachedInputPer1M);
+          }
+          if (matched.pricing.cacheWritePer1M !== undefined) {
+            state.draft.priceCacheWritePer1M = String(matched.pricing.cacheWritePer1M);
+          }
+        }
         if (!state.draft.isEditing && (!state.draft.name || state.draft.name === "worker")) {
           const tail = pickedId.split("/").pop() ?? pickedId;
           const slug = tail
@@ -2600,6 +3387,7 @@ document.addEventListener("click", (ev) => {
             .slice(0, 48);
           if (slug) state.draft.name = slug;
         }
+        skipNextDraftSync = true;
         render();
       }
       break;
@@ -2677,6 +3465,9 @@ document.addEventListener("click", (ev) => {
       state.tab = runId ? "runs" : "models";
       render();
       void fetchFullState(false).then(() => {
+        if (state.tab === "runs") {
+          void loadUsageStats(state.usageSinceDays);
+        }
         if (runId) {
           void loadRunDetail(runId);
         }
@@ -2737,24 +3528,33 @@ document.addEventListener("change", (ev) => {
         const preset = state.draft.cliPreset;
         if (preset === "claude") {
           state.draft.cliCommand = "claude";
-          state.draft.cliArgs = "-p {{prompt}} --output-format text";
+          state.draft.cliArgs = "-p --output-format text";
+          state.draft.cliPromptMode = "stdin";
         } else if (preset === "codex") {
           state.draft.cliCommand = "codex";
-          state.draft.cliArgs = "exec {{prompt}}";
+          state.draft.cliArgs = "exec -";
+          state.draft.cliPromptMode = "stdin";
         } else if (preset === "opencode") {
           state.draft.cliCommand = "opencode";
           state.draft.cliArgs = "run {{prompt}}";
+          state.draft.cliPromptMode = "arg";
         }
       }
     }
+    skipNextDraftSync = true;
     render();
     return;
+  }
+
+  if (state.draft && el.closest("#model-form")) {
+    syncDraftFromDom();
   }
 });
 
 document.addEventListener("input", (ev) => {
-  const el = ev.target as HTMLInputElement | null;
-  if (el && el.id === "remote-filter") {
+  const el = ev.target as HTMLInputElement | HTMLTextAreaElement | null;
+  if (!el) return;
+  if (el.id === "remote-filter" && el instanceof HTMLInputElement) {
     syncDraftFromDom();
     state.remoteModelsFilter = el.value;
     const cursorPos = el.selectionStart ?? el.value.length;
@@ -2764,7 +3564,40 @@ document.addEventListener("input", (ev) => {
       reFocused.focus();
       reFocused.setSelectionRange(cursorPos, cursorPos);
     }
+    return;
   }
+  if (state.draft && el.closest("#model-form")) {
+    syncDraftFromDom();
+  }
+});
+
+document.addEventListener("keydown", (ev) => {
+  const target = ev.target as HTMLElement | null;
+  if (!target || target.getAttribute("role") !== "tab") return;
+  if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight" && ev.key !== "Home" && ev.key !== "End") {
+    return;
+  }
+  ev.preventDefault();
+  const nextTab: TabId =
+    ev.key === "Home"
+      ? "models"
+      : ev.key === "End"
+        ? "runs"
+        : state.tab === "models"
+          ? "runs"
+          : "models";
+  if (nextTab !== state.tab) {
+    state.tab = nextTab;
+    render();
+    if (nextTab === "runs") {
+      void pollActiveRuns();
+      if (!state.usageStats) void loadUsageStats(state.usageSinceDays);
+      if (state.runs.length > 0 && !state.selectedRunDetail) {
+        void loadRunDetail(state.selectedRunId ?? state.runs[0].runId);
+      }
+    }
+  }
+  document.getElementById(`tab-${nextTab}`)?.focus();
 });
 
 document.addEventListener("submit", (ev) => {
@@ -2781,14 +3614,27 @@ document.addEventListener("submit", (ev) => {
 
 app.ontoolinput = ({ arguments: args }) => {
   state.pendingToolInput = args ?? null;
-  if (args && typeof args === "object" && "task" in args && "model" in args) {
+  const isDispatch =
+    args && typeof args === "object" && "task" in args && "model" in args;
+  const isParallel =
+    args && typeof args === "object" && "tasks" in args && Array.isArray(args.tasks);
+  if (isDispatch || isParallel) {
+    state.inlineInFlight = true;
     state.loading = true;
     render();
+    syncActiveRunsPolling();
+    window.setTimeout(() => {
+      if (state.inlineInFlight) void pollActiveRuns();
+    }, 350);
   }
 };
 
 app.ontoolresult = (result) => {
   receivedToolResult = true;
+  state.inlineInFlight = false;
+  state.pendingToolInput = null;
+  syncActiveRunsPolling();
+
   const data = extractStructured(result);
   if (!data) {
     void fetchFullState(false);
@@ -2818,8 +3664,11 @@ app.ontoolresult = (result) => {
     applyPanelState(data as unknown as PanelStatePayload);
     state.loading = false;
     render();
-    if (state.tab === "runs" && state.selectedRunId) {
-      void loadRunDetail(state.selectedRunId);
+    if (state.tab === "runs") {
+      void loadUsageStats(state.usageSinceDays);
+      if (state.selectedRunId) {
+        void loadRunDetail(state.selectedRunId);
+      }
     }
     return;
   }
@@ -2842,11 +3691,18 @@ async function bootstrap(): Promise<void> {
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
     render();
+    syncActiveRunsPolling();
+    if (state.inlineInFlight) {
+      window.setTimeout(() => {
+        if (state.inlineInFlight) void pollActiveRuns();
+      }, 350);
+    }
 
     // If the host does not push an initial ontoolresult shortly after handshake, fetch state directly
     window.setTimeout(() => {
       if (
         !receivedToolResult &&
+        !state.inlineInFlight &&
         state.mode === "panel" &&
         Object.keys(state.config.models).length === 0 &&
         state.presets.length === 0
@@ -2861,6 +3717,7 @@ async function bootstrap(): Promise<void> {
       text: `连接 MCP App 宿主失败: ${err instanceof Error ? err.message : String(err)}`,
     };
     render();
+    renderToast();
   }
 }
 
