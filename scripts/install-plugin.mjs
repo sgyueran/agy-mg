@@ -200,17 +200,25 @@ async function replaceInstallation(stageDir, targetDir) {
   }
 }
 
-/** @param {string} targetDir @returns {Promise<string[]>} */
-export async function installPlugin(targetDir) {
-  await verifyFiles(pluginSrcDir, pluginFiles, "Ensure the plugin source is complete.");
-  await verifyFiles(distSrcDir, distFiles, "Run `npm run build` first.");
+/**
+ * @param {string} targetDir
+ * @param {{ sourceRoot?: string }} [options]
+ * @returns {Promise<string[]>}
+ */
+export async function installPlugin(targetDir, options = {}) {
+  const sourceRoot = options.sourceRoot ? path.resolve(options.sourceRoot) : rootDir;
+  const activePluginSrcDir = path.join(sourceRoot, "plugin");
+  const activeDistSrcDir = path.join(sourceRoot, "dist");
+
+  await verifyFiles(activePluginSrcDir, pluginFiles, "Ensure the plugin source is complete.");
+  await verifyFiles(activeDistSrcDir, distFiles, "Run `npm run build` first.");
 
   const parentDir = path.dirname(targetDir);
   const overlaps = (a, b) => {
     const rel = path.relative(a, b);
     return !path.isAbsolute(rel) && rel.split(path.sep)[0] !== "..";
   };
-  for (const source of [pluginSrcDir, distSrcDir]) {
+  for (const source of [activePluginSrcDir, activeDistSrcDir]) {
     if (overlaps(source, parentDir) || overlaps(source, targetDir) || overlaps(targetDir, source)) {
       throw new Error(`Cannot stage or install over source directory: ${source}`);
     }
@@ -221,8 +229,8 @@ export async function installPlugin(targetDir) {
     const stageDir = path.join(tempDir, "plugin");
     const copiedFiles = [];
     const stagedDist = path.join(stageDir, "dist");
-    await copyTree(pluginSrcDir, stageDir, copiedFiles, stageDir);
-    await copyTree(distSrcDir, stagedDist, copiedFiles, stageDir);
+    await copyTree(activePluginSrcDir, stageDir, copiedFiles, stageDir);
+    await copyTree(activeDistSrcDir, stagedDist, copiedFiles, stageDir);
     await verifyFiles(stageDir, pluginFiles, "Check the staged plugin files.");
     await verifyFiles(stagedDist, distFiles, "Check the staged build files.");
 

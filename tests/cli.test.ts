@@ -448,9 +448,27 @@ it("prevents false positives and supports English/custom/wildcard routing in pre
 it("falls back to in-place sync and rolls back cleanly when fs.rename hits EPERM on locked managed dirs", async () => {
   // @ts-expect-error Standalone JS installer has no declaration file.
   const { installPlugin } = (await import("../scripts/install-plugin.mjs")) as {
-    installPlugin: (targetDir: string) => Promise<string[]>;
+    installPlugin: (targetDir: string, options?: { sourceRoot?: string }) => Promise<string[]>;
   };
-  const target = path.join(tempDir, "locked-install");
+  const sourceRoot = path.join(tempDir, "mock-source");
+  const installParent = path.join(tempDir, "install-parent");
+  const target = path.join(installParent, "locked-install");
+
+  // Seed self-contained plugin/ and dist/ sources so this test runs cleanly before `npm run build`
+  const mockSourceFiles: Record<string, string> = {
+    "plugin/plugin.json": '{"name":"agy-mg","version":"0.3.0"}',
+    "plugin/mcp_config.json": "{}",
+    "plugin/hooks.json": "{}",
+    "plugin/hooks/pre-invocation.mjs": "export {};",
+    "dist/mcp-server.mjs": "NEW_MCP_SERVER",
+    "dist/cli.mjs": "NEW_CLI",
+    "dist/ui/app.html": "<!doctype html><html></html>",
+  };
+  for (const [rel, body] of Object.entries(mockSourceFiles)) {
+    const dest = path.join(sourceRoot, rel);
+    await fs.mkdir(path.dirname(dest), { recursive: true });
+    await fs.writeFile(dest, body, "utf8");
+  }
 
   // Seed an existing installation with an older dist/ and a stale dist/old-chunk.mjs
   await fs.mkdir(path.join(target, "dist", "ui"), { recursive: true });
@@ -473,14 +491,14 @@ it("falls back to in-place sync and rolls back cleanly when fs.rename hits EPERM
     return realRename(oldPath, newPath);
   });
 
-  const copied = await installPlugin(target);
+  const copied = await installPlugin(target, { sourceRoot });
   renameSpy.mockRestore();
 
   expect(copied).toContain("dist/mcp-server.mjs");
-  expect(await fs.readFile(path.join(target, "dist", "mcp-server.mjs"), "utf8")).not.toBe("OLD_MCP_SERVER");
+  expect(await fs.readFile(path.join(target, "dist", "mcp-server.mjs"), "utf8")).toBe("NEW_MCP_SERVER");
   await expect(fs.stat(path.join(target, "dist", "old-chunk.mjs"))).rejects.toMatchObject({ code: "ENOENT" });
   expect(await fs.readFile(path.join(target, "keep.txt"), "utf8")).toBe("user-file");
-  expect(await fs.readdir(tempDir)).toEqual(["locked-install"]);
+  expect(await fs.readdir(installParent)).toEqual(["locked-install"]);
 
   // 2. If a later step fails after in-place dist sync, rollback restores previous dist files cleanly
   await fs.writeFile(path.join(target, "dist", "mcp-server.mjs"), "PREVIOUS_LIVE_SERVER");
@@ -496,7 +514,7 @@ it("falls back to in-place sync and rolls back cleanly when fs.rename hits EPERM
     return realRename(oldPath, newPath);
   });
 
-  await expect(installPlugin(target)).rejects.toThrow(/EIO simulated failure/);
+  await expect(installPlugin(target, { sourceRoot })).rejects.toThrow(/EIO simulated failure/);
   failAfterDistSpy.mockRestore();
 
   expect(await fs.readFile(path.join(target, "dist", "mcp-server.mjs"), "utf8")).toBe(
@@ -505,5 +523,5 @@ it("falls back to in-place sync and rolls back cleanly when fs.rename hits EPERM
   expect(await fs.readFile(path.join(target, "dist", "previous-only.mjs"), "utf8")).toBe(
     "KEEP_ON_ROLLBACK",
   );
-  expect(await fs.readdir(tempDir)).toEqual(["locked-install"]);
+  expect(await fs.readdir(installParent)).toEqual(["locked-install"]);
 });

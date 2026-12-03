@@ -205,7 +205,8 @@ export function resolveNodeScriptFromCmdShim(shimPath: string): ParsedNodeShim |
     if (!/\.(?:m|c)?js$/i.test(trimmed)) return undefined;
     const expanded = trimmed
       .replace(/%~dp0[\\/]?/gi, `${shimDir}${path.sep}`)
-      .replace(/%dp0%[\\/]?/gi, `${shimDir}${path.sep}`);
+      .replace(/%dp0%[\\/]?/gi, `${shimDir}${path.sep}`)
+      .replace(/\\/g, path.sep);
     const candidate = path.resolve(shimDir, expanded);
     try {
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
